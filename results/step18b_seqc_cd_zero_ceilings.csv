@@ -1,0 +1,2 @@
+"dataset","contrast","T_obs","T_E_obs","min_C_obs","n_perm","n_perm_with_zero_ceiling","mean_zero_ceilings_when_any","n_perm_T_infinite","n_perm_T_undefined","p_rule_used","p_zero_excluded","p_raw_E","T_perm_median_finite"
+"SEQC","C-D",2.31643323507306,0.0555070896212803,0.0119609209961192,999,4,1,4,0,0.708,0.710843373493976,0.033,1.8235378742787

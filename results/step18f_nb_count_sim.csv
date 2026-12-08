@@ -1,0 +1,4 @@
+"base","scenario","dispersion_factor_max_min","n_sim","B","mean_sd_ratio","mean_T_rho","reject05_perm_rho","reject05_perm_E","reject05_boot_rho","reject10_perm_rho","reject10_perm_E","reject10_boot_rho"
+"SEQC","null_equal_dispersion",1,100,49,1.04071132201519,1.00048477862294,0.02,0.06,0.04,0.08,0.07,0.09
+"SEQC","null_real_dispersion",14.9109333870228,100,49,1.50735583417763,0.997224320609026,0.09,0.02,0.06,0.12,0.05,0.08
+"SEQC","kappa_0.5",1,100,49,1.04659691366239,0.894528857376017,1,1,1,1,1,1
