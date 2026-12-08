@@ -28,4 +28,4 @@ The `results` folder contains the results as CSV files.
 | step15 | Processed data as gzip CSV |
 | step16 | Ties near the top of the ranked lists; global test with one laboratory at twice the replicate SD |
 | step17 | Replicate SD of each laboratory in the real data |
-
+| step18 | Revision analyses: unequal noise, zero ceilings, gene level, direction, grid bounds, count data |
