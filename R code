@@ -2,7 +2,7 @@
 # Noise-ceiling normalisation of rank-biased overlap (RBO)
 # for the between-laboratory reproducibility of ranked gene lists
 #
-# Cumulative pipeline, step00-step17. Each step writes CSV files and
+# Cumulative pipeline, step00-step18. Each step writes CSV files and
 # is skipped when its outputs already exist (set REDO_STEPxx <- TRUE to rerun).
 # Internet access is needed only once, in step03 (data download).
 #
@@ -24,6 +24,7 @@
 # step15  processed data as gzip CSV (software-independent copies)
 # step16  ties near the top of the lists; one laboratory with twice the replicate SD
 # step17  replicate SD of each laboratory in the real data
+# step18  revision analyses: unequal noise, zero ceilings, gene level, direction, grid bounds, count data
 # =====================================================================
 
 # ---- step00: folders and settings ----
@@ -2147,3 +2148,424 @@ if (!REDO_STEP17 && file.exists(f17)) {
   print(read.csv(f17), digits = 3)
 }
 cat("step17 output files:", f17, "\n")
+
+# ---- step18: analyses for the first revision ----
+# 18a unequal replicate noise: simulation at the real SD ratios; bootstrap test that keeps each laboratory's noise
+# 18b SEQC C vs D: permutations with zero ceilings
+# 18c MAQC: probe-set level versus unique-gene level
+# 18d direction of change: sign agreement; separate up- and down-regulated lists
+# 18e grid accuracy: lower and upper bounds for the null p-values
+# 18f count-based (negative binomial) simulation calibrated to SEQC
+REDO_STEP18 <- FALSE  # TRUE recomputes all parts of step18
+RUN_18A_SIM <- TRUE   # FALSE skips the long simulation in 18a
+RUN_18F     <- TRUE   # FALSE skips the long simulation in 18f
+R_18        <- 100    # data sets per scenario (parallel), as in step13 and step16
+R_18_SER    <- 40     # data sets per scenario if run serially
+B_18        <- 49     # permutations and bootstrap draws per simulated data set
+B_18_REAL   <- 999    # permutations and bootstrap draws for the real data
+GENE_SD_CV  <- 0.25   # extra gene-by-laboratory variation of the replicate SD (lognormal SD)
+
+f18a1 <- "step18a_hetero_noise_sim.csv"
+f18a2 <- "step18a_bootstrap_real.csv"
+f18b  <- "step18b_seqc_cd_zero_ceilings.csv"
+f18c0 <- "step18c_probe_to_gene.csv"
+f18c  <- "step18c_gene_level.csv"
+f18d1 <- "step18d_sign_agreement.csv"
+f18d2 <- "step18d_up_down_tests.csv"
+f18e  <- "step18e_grid_pvalue_bounds.csv"
+f18f  <- "step18f_nb_count_sim.csv"
+need18 <- function(f) REDO_STEP18 || !file.exists(f)
+
+TOPK_MODE <- "abs"                                                # "abs" (as before), "up" or "down"
+top_k <- function(sc, k) switch(TOPK_MODE, up = order(-sc)[1:k], down = order(sc)[1:k], order(-abs(sc))[1:k])
+
+pooled_s2 <- function(l) (rowSums((l$A - rowMeans(l$A))^2) + rowSums((l$B - rowMeans(l$B))^2)) /
+  (ncol(l$A) + ncol(l$B) - 2)                                    # within-laboratory replicate variance per gene
+
+boot_null <- function(labs) {                                     # null model: common means, own replicate SD per laboratory
+  s2  <- sapply(labs, pooled_s2)
+  sig <- sqrt(rowMeans(s2)); ok <- sig > 0
+  f   <- apply(sqrt(s2[ok, , drop = FALSE]) / sig[ok], 2, median) # laboratory SD factor
+  muA <- rowMeans(sapply(labs, function(l) rowMeans(l$A)))
+  muB <- rowMeans(sapply(labs, function(l) rowMeans(l$B)))
+  nA  <- sapply(labs, function(l) ncol(l$A)); nB <- sapply(labs, function(l) ncol(l$B))
+  nm  <- names(labs); G <- length(sig)
+  rm(labs, s2)
+  function() setNames(lapply(seq_along(nA), function(i)
+    list(A = muA + f[i] * sig * matrix(rnorm(G * nA[i]), G),
+         B = muB + f[i] * sig * matrix(rnorm(G * nB[i]), G))), nm)
+}
+
+sd_factors <- function(ds, ct) {                                  # laboratory SD factors (step17; embedded copy if missing)
+  emb <- list("MAQC A-B" = c(0.1077, 0.1108, 0.1079, 0.1463, 0.1222, 0.1104),
+              "MAQC C-D" = c(0.1055, 0.0998, 0.1325, 0.1612, 0.0927, 0.0729),
+              "SEQC A-B" = c(0.2343, 0.3082, 0.3986, 0.1760, 0.6332, 0.1438))
+  v <- NULL
+  if (file.exists(f17)) { s <- read.csv(f17); v <- s$median_sd[s$dataset == ds & s$contrast == ct] }
+  if (length(v) != 6) v <- emb[[paste(ds, ct)]]
+  v / sqrt(mean(v^2))                                             # root mean square factor = 1
+}
+
+sd_ratio_of <- function(labs) { s <- sapply(labs, function(l) median(sqrt(pooled_s2(l)))); max(s) / min(s) }
+
+one18 <- function(labs_s) {                                       # one simulated data set: permutation and bootstrap tests
+  obs  <- glob_stat2_n(labs_s, SPL10, BTW10)
+  perm <- replicate(B_18, glob_stat2_n(permute_labs(labs_s), SPL10, BTW10))
+  gen  <- boot_null(labs_s)
+  boot <- replicate(B_18, glob_stat_n(gen(), SPL10, BTW10))
+  c(T_rho = obs[["rho"]], T_E = obs[["E"]],
+    p_perm_rho = (1 + sum(perm["rho", ] <= obs[["rho"]], na.rm = TRUE)) / (B_18 + 1),
+    p_perm_E   = (1 + sum(perm["E", ] <= obs[["E"]], na.rm = TRUE)) / (B_18 + 1),
+    p_boot_rho = (1 + sum(boot <= obs[["rho"]], na.rm = TRUE)) / (B_18 + 1),
+    sd_ratio   = sd_ratio_of(labs_s))
+}
+summ18 <- function(v, ...) data.frame(..., n_sim = nrow(v), B = B_18,
+  mean_sd_ratio = mean(v[, "sd_ratio"]), mean_T_rho = mean(v[, "T_rho"]),
+  reject05_perm_rho = mean(v[, "p_perm_rho"] <= 0.05), reject05_perm_E = mean(v[, "p_perm_E"] <= 0.05),
+  reject05_boot_rho = mean(v[, "p_boot_rho"] <= 0.05),
+  reject10_perm_rho = mean(v[, "p_perm_rho"] <= 0.10), reject10_perm_E = mean(v[, "p_perm_E"] <= 0.10),
+  reject10_boot_rho = mean(v[, "p_boot_rho"] <= 0.10))
+
+stats_ce <- function(labs, s0) {                                  # mean rho, mean raw RBO and ceilings from the same lists
+  ll <- lapply(labs, lab_lists, ranking = "LFC", s0 = s0); L <- length(labs); Cv <- sapply(ll, `[[`, "C")
+  r <- e <- c()
+  for (i in 1:(L - 1)) for (j in (i + 1):L) {
+    E <- mean(mapply(rbo_lists, ll[[i]]$pool, ll[[j]]$pool)); e <- c(e, E); r <- c(r, E / sqrt(Cv[i] * Cv[j]))
+  }
+  c(T = mean(r), T_E = mean(e), n_zero_C = sum(Cv <= 0), min_C = min(Cv))
+}
+
+annot_A <- function(ids) {                                        # method A: Bioconductor annotation package
+  if (!bioc_ok("AnnotationDbi") || !bioc_ok("hgu133plus2.db")) stop("hgu133plus2.db could not be installed")
+  db <- getExportedValue("hgu133plus2.db", "hgu133plus2.db")
+  m  <- AnnotationDbi::mapIds(db, keys = ids, column = "ENTREZID", keytype = "PROBEID", multiVals = "list")
+  g  <- sapply(m, function(z) if (length(z) == 1 && !is.na(z)) as.character(z) else NA_character_)
+  data.frame(probe = ids, entrez = unname(g[ids]), source = "hgu133plus2.db")
+}
+annot_B <- function(ids) {                                        # method B: GEO platform annotation file
+  gz <- download_tmp("https://ftp.ncbi.nlm.nih.gov/geo/platforms/GPLnnn/GPL570/annot/GPL570.annot.gz")
+  L  <- readLines(gzfile(gz), warn = FALSE, encoding = "UTF-8")
+  L  <- iconv(L, "UTF-8", "UTF-8", sub = "")                      # drop invalid bytes
+  b  <- which(L == "!platform_table_begin"); e <- which(L == "!platform_table_end")
+  tab <- read.delim(text = L[(b + 1):(e - 1)], check.names = FALSE, quote = "", stringsAsFactors = FALSE,
+                    colClasses = "character")
+  gid <- tab[["Gene ID"]]; gid[is.na(gid) | gid == "" | grepl("///", gid)] <- NA
+  data.frame(probe = ids, entrez = gid[match(ids, tab$ID)], source = "GEO GPL570.annot")
+}
+
+prep_seqc_counts <- function(s) {                                 # raw counts, same genes and libraries as prep_seqc
+  cnt <- list(); key <- NULL
+  for (site in names(s$ilm)) {
+    tb <- s$ilm[[site]]
+    if ("IsERCC" %in% names(tb)) tb <- tb[!as.logical(tb$IsERCC), ]
+    pc <- parse_lib_cols(colnames(tb)); pc <- pc[pc$samp %in% c("A", "B", "C", "D"), ]
+    if (DROP_VENDOR) pc <- pc[pc$repl != "5", ]
+    M  <- as.matrix(tb[, pc$col]); storage.mode(M) <- "double"
+    Cm <- t(rowsum(t(M), paste(pc$samp, pc$repl, sep = "_")))
+    rownames(Cm) <- paste(tb$EntrezID, tb$Symbol)
+    Cm <- Cm[!duplicated(rownames(Cm)), , drop = FALSE]
+    cnt[[site]] <- Cm
+    key <- if (is.null(key)) rownames(Cm) else intersect(key, rownames(Cm))
+  }
+  all <- do.call(cbind, lapply(cnt, function(Cm) Cm[key, , drop = FALSE]))
+  keep <- rowMeans(t(t(all) / colSums(all)) * 1e6) >= 1
+  lapply(cnt, function(Cm) {
+    lib <- colSums(Cm[key, , drop = FALSE]); X <- Cm[key[keep], , drop = FALSE]; smp <- sub("_.*", "", colnames(X))
+    list(A = X[, smp == "A", drop = FALSE], B = X[, smp == "B", drop = FALSE], libA = lib[smp == "A"], libB = lib[smp == "B"])
+  })
+}
+
+nb_calib <- function(cc, genes) {                                 # NB means and dispersions from the real counts
+  Lm   <- median(unlist(lapply(cc, function(x) c(x$libA, x$libB))))
+  prop <- function(M, lib) t(t(M[genes, , drop = FALSE]) / lib)
+  pA <- rowMeans(do.call(cbind, lapply(cc, function(x) prop(x$A, x$libA))))
+  pB <- rowMeans(do.call(cbind, lapply(cc, function(x) prop(x$B, x$libB))))
+  disp <- sapply(cc, function(x) {
+    d2 <- sapply(list(list(x$A, x$libA), list(x$B, x$libB)), function(z) {
+      y <- prop(z[[1]], z[[2]]) * Lm; m <- rowMeans(y); v <- apply(y, 1, var)
+      (v - m) / pmax(m, 1e-8)^2 })                                # method-of-moments dispersion
+    rowMeans(d2) })
+  disp_g <- pmax(apply(disp, 1, median), 1e-3)
+  disp_g <- pmin(disp_g, quantile(disp_g, 0.99, names = FALSE))
+  d_lab  <- apply(pmax(disp, 1e-4) / disp_g, 2, median)
+  list(pA = pA, pB = pB, disp = disp_g, d_lab = d_lab / exp(mean(log(d_lab))), Lm = Lm)
+}
+
+sim_lab_nb <- function(nb, n, b_sd = 0, dmult = 1) {              # one laboratory: NB counts -> log2 CPM as in prep_seqc
+  G <- length(nb$pA); b <- rnorm(G, 0, b_sd)
+  one <- function(p, sgn) {
+    lib <- nb$Lm * exp(rnorm(n, 0, 0.1))
+    mu  <- outer(p * 2^(sgn * b / 2), lib)
+    C   <- matrix(rnbinom(G * n, size = 1 / (nb$disp * dmult), mu = mu), G)
+    log2(t(t(C + 2) / (lib + 4)) * 1e6)
+  }
+  list(A = one(nb$pA, 1), B = one(nb$pB, -1))
+}
+
+null_joint_dp <- function(N, k, w, n_bins = N_BINS) {             # joint null law of (X_k, gridded R), same grid as null_dist_dp
+  W     <- rev(cumsum(rev(w)))
+  t_max <- sum(w * seq_len(k))
+  m_up  <- qhyper(1e-12, k, N - k, k, lower.tail = FALSE)
+  t_cap <- min(t_max, max(m_up, 1) * W[1])
+  h     <- t_cap / (n_bins - 1)
+  s1    <- round(W / h); s2 <- round(2 * W / h)
+  P     <- matrix(0, k + 1, n_bins); P[1, 1] <- 1
+  shift_cols <- function(M, s) {
+    if (s == 0) return(M)
+    out <- matrix(0, nrow(M), n_bins)
+    if (s < n_bins) out[, (1 + s):n_bins] <- M[, 1:(n_bins - s), drop = FALSE]
+    keep <- max(1, n_bins - s + 1)
+    out[, n_bins] <- out[, n_bins] + rowSums(M[, keep:n_bins, drop = FALSE])
+    out
+  }
+  for (d in seq_len(k)) {
+    x  <- 0:(d - 1); r <- N - (d - 1); a <- (d - 1 - x) / r
+    p0 <- (1 - a) * (1 - a - 1 / r); p1 <- 2 * a * (1 - a) + (1 - a) / r; p2 <- a^2
+    Pr <- P[x + 1, , drop = FALSE]; Q <- matrix(0, k + 1, n_bins)
+    Q[x + 1, ] <- Q[x + 1, , drop = FALSE] + p0 * Pr
+    Q[x + 2, ] <- Q[x + 2, , drop = FALSE] + p1 * shift_cols(Pr, s1[d])
+    ok2 <- which(x + 2 <= d)
+    if (length(ok2) > 0) Q[x[ok2] + 3, ] <- Q[x[ok2] + 3, , drop = FALSE] + p2[ok2] * shift_cols(Pr[ok2, , drop = FALSE], s2[d])
+    P <- Q
+  }
+  list(P = P, h = h, n_bins = n_bins, value = (0:(n_bins - 1)) * h, m_up = m_up, t_cap = t_cap)
+}
+
+run_reps18 <- function(n, fun, keep = character(), n_serial = n) {   # as run_reps, but always sends the objects in keep
+  out <- NULL
+  if (N_CORES > 1) out <- tryCatch({
+    cl <- parallel::makeCluster(N_CORES)
+    on.exit(parallel::stopCluster(cl), add = TRUE)
+    vars <- Filter(function(v) { o <- get(v, envir = globalenv())
+                                 is.function(o) || as.numeric(object.size(o)) < 5e7 }, ls(globalenv()))
+    parallel::clusterExport(cl, union(vars, keep), envir = globalenv())
+    parallel::clusterSetRNGStream(cl, sample.int(1e9, 1))
+    parallel::parLapply(cl, seq_len(n), fun)
+  }, error = function(e) { cat("  parallel run failed, continuing serially:", conditionMessage(e), "\n"); NULL })
+  if (is.null(out)) out <- lapply(seq_len(n_serial), fun)
+  out
+}
+
+all18 <- c(f18a1, f18a2, f18b, f18c, f18d1, f18d2, f18e, f18f)
+if (!RUN_18A_SIM) all18 <- setdiff(all18, f18a1)
+if (!RUN_18F) all18 <- setdiff(all18, f18f)
+if (!REDO_STEP18 && all(file.exists(all18))) {
+  cat("step18 outputs exist, skipping (set REDO_STEP18 <- TRUE to rerun).\n")
+} else {
+  t18 <- Sys.time()
+  par10 <- readRDS(f_par); ds10 <- list()
+  if (file.exists(f_maqc)) ds10$MAQC <- prep_maqc(readRDS(f_maqc))
+  if (file.exists(f_seqc)) ds10$SEQC <- prep_seqc(readRDS(f_seqc))
+
+  # ---- 18b: SEQC C vs D, permutations with zero ceilings ----
+  if (need18(f18b) && !is.null(ds10$SEQC)) {
+    set.seed(20261210); rl18b <- real_labs("SEQC", "C-D")
+    labs18b <- rl18b$labs; s0_18b <- rl18b$s0; rm(rl18b)        # small objects, so parallel workers receive them
+    cat(sprintf("18b: SEQC C-D, %d permutations...\n", B_18_REAL))
+    obs <- stats_ce(labs18b, s0_18b)
+    pm  <- do.call(rbind, run_reps18(B_18_REAL, function(r) stats_ce(permute_labs(labs18b), s0_18b), keep = c("labs18b", "s0_18b")))
+    z <- pm[, "n_zero_C"] > 0; Tp <- pm[, "T"]; nb_ <- nrow(pm)
+    write.csv(data.frame(dataset = "SEQC", contrast = "C-D", T_obs = obs[["T"]], T_E_obs = obs[["T_E"]],
+      min_C_obs = obs[["min_C"]], n_perm = nb_, n_perm_with_zero_ceiling = sum(z),
+      mean_zero_ceilings_when_any = if (any(z)) mean(pm[z, "n_zero_C"]) else 0,
+      n_perm_T_infinite = sum(is.infinite(Tp)), n_perm_T_undefined = sum(is.nan(Tp)),
+      p_rule_used = (1 + sum(Tp <= obs[["T"]], na.rm = TRUE)) / (nb_ + 1),       # zero ceiling -> rho infinite, never below T_obs
+      p_zero_excluded = (1 + sum(Tp[!z] <= obs[["T"]], na.rm = TRUE)) / (sum(!z) + 1),
+      p_raw_E = (1 + sum(pm[, "T_E"] <= obs[["T_E"]])) / (nb_ + 1),
+      T_perm_median_finite = median(Tp[is.finite(Tp)])), f18b, row.names = FALSE)
+    print(read.csv(f18b), digits = 3)
+  }
+
+  # ---- 18e: grid accuracy, bounds for the null p-values ----
+  if (need18(f18e)) {
+    cat("18e: grid bounds...\n")
+    Ns <- c(MAQC = if (!is.null(ds10$MAQC)) nrow(ds10$MAQC[[1]]$A) else NA,
+            SEQC = if (!is.null(ds10$SEQC)) nrow(ds10$SEQC[[1]]$A) else NA)
+    if (file.exists(f18c)) { gl <- read.csv(f18c); if ("n_features" %in% names(gl)) Ns <- c(Ns, MAQC_gene = gl$n_features[1]) }
+    Ns <- Ns[!is.na(Ns)]
+    pa <- if (file.exists(f12a)) read.csv(f12a) else NULL; ce <- if (file.exists(f12b)) read.csv(f12b) else NULL
+    w <- rbo_weights(K_LIST, P_RBO, "ext"); out <- list()
+    for (nm in names(Ns)) {
+      N <- Ns[[nm]]; mom <- null_moments_exact(N, K_LIST, w); jd <- null_joint_dp(N, K_LIST, w)
+      Sx <- t(apply(jd$P, 1, function(p) rev(cumsum(rev(p)))))    # Sx[x+1, i] = P(X_k = x, gridded R >= value[i])
+      cell_of <- function(u) ceiling(u / jd$h - 1e-9) + 1
+      tail_x <- function(u, xs) sum(sapply(xs, function(x) {      # sum over x of P(X_k = x, gridded R >= u(x))
+        i <- cell_of(u[x + 1]); if (i <= 1) sum(jd$P[x + 1, ]) else if (i > jd$n_bins) 0 else Sx[x + 1, i] }))
+      xs <- 0:K_LIST
+      p_grid  <- function(r) tail_x(rep(r, K_LIST + 1), xs)
+      p_lower <- function(r) tail_x(r + xs * jd$h / 2, xs)       # |gridded R - R| <= X_k h / 2
+      p_upper <- function(r) tail_x(r - xs * jd$h / 2, xs)
+      prob <- colSums(jd$P); cdf <- cumsum(prob)
+      qv <- sapply(c(0.95, 0.99, 0.999), function(a) jd$value[which(cdf >= a - 1e-12)[1]])
+      dsn <- sub("_.*", "", nm)
+      pts <- c(null_mean = mom$mean, null_q95 = qv[1], null_q99 = qv[2], null_q999 = qv[3])
+      if (!is.null(ce) && any(ce$dataset == dsn) && nm != "MAQC_gene") pts <- c(pts, smallest_ceiling = min(ce$C[ce$dataset == dsn]))
+      if (!is.null(pa) && any(pa$dataset == dsn) && nm != "MAQC_gene") pts <- c(pts, smallest_E = min(pa$E[pa$dataset == dsn]))
+      grid_r <- jd$value[seq(1, which(cdf >= 1 - 1e-6)[1], length.out = 400)]   # bound width over the bulk of the null
+      wid <- sapply(grid_r, function(r) p_upper(r) - p_lower(r))
+      out[[nm]] <- data.frame(setting = nm, N = N, k = K_LIST, p_rbo = P_RBO, cells = jd$n_bins, h = jd$h,
+        point = names(pts), r = unname(pts), p_grid = sapply(pts, p_grid),
+        p_lower = sapply(pts, p_lower), p_upper = sapply(pts, p_upper),
+        max_bound_width = max(wid), mass_overflow_cell = sum(jd$P[, jd$n_bins]),
+        overflow_bound = phyper(jd$m_up, K_LIST, N - K_LIST, K_LIST, lower.tail = FALSE), row.names = NULL)
+    }
+    write.csv(do.call(rbind, out), f18e, row.names = FALSE)
+    print(read.csv(f18e), digits = 3)
+  }
+
+  # ---- 18c: MAQC at the unique-gene level ----
+  if (need18(f18c) && !is.null(ds10$MAQC)) {
+    labs0 <- ds10$MAQC; ids <- rownames(labs0[[1]]$A); an <- NULL
+    if (file.exists(f18c0)) an <- read.csv(f18c0, colClasses = "character") else {
+      an <- tryCatch(annot_A(ids), error = function(e) { cat("  18c method A failed:", conditionMessage(e), "\n"); NULL })
+      if (is.null(an) || sum(!is.na(an$entrez)) < 1000)
+        an <- tryCatch(annot_B(ids), error = function(e) { cat("  18c method B failed:", conditionMessage(e), "\n"); NULL })
+      if (!is.null(an)) write.csv(an, f18c0, row.names = FALSE)
+    }
+    if (is.null(an)) {
+      write.csv(data.frame(note = "probe annotation could not be obtained (methods A and B failed)"), f18c, row.names = FALSE)
+    } else {
+      set.seed(20261211)
+      an <- an[match(ids, an$probe), ]; ok <- !is.na(an$entrez) & an$entrez != ""
+      am <- rowMeans(do.call(cbind, lapply(labs0, function(l) do.call(cbind, l))))  # mean expression over all arrays
+      idx <- which(ok); idx <- idx[order(-am[idx])]
+      rep_probe <- sort(idx[!duplicated(an$entrez[idx])])          # highest-expressed probe set per gene
+      labs_g <- lapply(labs0, function(l) lapply(l, function(X) X[rep_probe, , drop = FALSE]))
+      out <- list()
+      for (ct in c("A-B", "C-D")) {
+        g <- strsplit(ct, "-")[[1]]; s0 <- median(par10[[paste("MAQC", ct)]]$sigma^2)
+        rl <- real_labs("MAQC", ct)                                # probe level: distinct genes in the top 100
+        dup <- sapply(rl$labs, function(l) {
+          e <- an$entrez[match(rownames(l$A)[top_k(score_fun(l$A, l$B, "LFC"), K_LIST)], an$probe)]
+          c(distinct = length(unique(e[!is.na(e) & e != ""])), no_gene = sum(is.na(e) | e == "")) })
+        keep <- prefilter_real(labs_g, g[1], g[2], s0)
+        labs18c <- lapply(labs_g, sub_lab, g1 = g[1], g2 = g[2], keep = keep)
+        cat(sprintf("18c: MAQC %s gene level, %d permutations...\n", ct, B_18_REAL))
+        st <- all_stats(labs18c, "LFC", s0)
+        perm <- unlist(run_reps18(B_18_REAL, function(r) all_stats(permute_labs(labs18c), "LFC", s0)$glob, keep = c("labs18c", "s0")))
+        N_g <- nrow(labs_g[[1]]$A); Rv <- st$R[upper.tri(st$R)]
+        out[[ct]] <- data.frame(dataset = "MAQC", contrast = ct, level = "unique gene", annotation = an$source[1],
+          n_probes = length(ids), n_features = N_g,
+          floor = null_moments_exact(N_g, K_LIST, rbo_weights(K_LIST, P_RBO, "ext"))$mean,
+          C_min = min(st$C), C_max = max(st$C), rho_min = min(Rv), rho_max = max(Rv),
+          T_obs = st$glob, T_perm_mean = mean(perm), p_global = (1 + sum(perm <= st$glob)) / (length(perm) + 1),
+          B = length(perm), probe_level_distinct_genes_top100 = mean(dup["distinct", ]),
+          probe_level_no_gene_top100 = mean(dup["no_gene", ]))
+        write.csv(do.call(rbind, out), f18c, row.names = FALSE)
+      }
+      print(read.csv(f18c), digits = 3)
+    }
+  }
+
+  # ---- 18d: direction of change ----
+  if (need18(f18d1)) {
+    out <- list()
+    for (i in seq_len(nrow(configs7))) {
+      cf <- configs7[i, ]; if (is.null(ds10[[cf$dataset]])) next
+      rl <- real_labs(cf$dataset, cf$contrast)
+      sc <- lapply(rl$labs, function(l) score_fun(l$A, l$B, "LFC")); tk <- lapply(sc, function(s) order(-abs(s))[1:K_LIST])
+      pr <- combn(names(sc), 2)
+      for (j in seq_len(ncol(pr))) { a <- pr[1, j]; b <- pr[2, j]; cm <- intersect(tk[[a]], tk[[b]])
+        out[[length(out) + 1]] <- data.frame(dataset = cf$dataset, contrast = cf$contrast, lab1 = a, lab2 = b,
+          n_common_top100 = length(cm), n_opposite_sign = sum(sign(sc[[a]][cm]) != sign(sc[[b]][cm])),
+          prop_same_sign = mean(sign(sc[[a]][cm]) == sign(sc[[b]][cm]))) }
+    }
+    write.csv(do.call(rbind, out), f18d1, row.names = FALSE)
+    d1 <- read.csv(f18d1); print(aggregate(cbind(n_common_top100, n_opposite_sign, prop_same_sign) ~ dataset + contrast, d1, mean), digits = 3)
+  }
+  if (need18(f18d2)) {
+    set.seed(20261212)
+    out <- if (file.exists(f18d2) && !REDO_STEP18) read.csv(f18d2, stringsAsFactors = FALSE) else NULL
+    tryCatch({
+      for (i in seq_len(nrow(configs7))) for (md in c("up", "down")) {
+        cf <- configs7[i, ]; if (is.null(ds10[[cf$dataset]])) next
+        if (!is.null(out) && any(out$dataset == cf$dataset & out$contrast == cf$contrast & out$list == md)) next
+        TOPK_MODE <- md
+        rl18d <- real_labs(cf$dataset, cf$contrast); labs18d <- rl18d$labs; s0_18d <- rl18d$s0; rm(rl18d)
+        cat(sprintf("18d: %s %s, %s-regulated lists, %d permutations...\n", cf$dataset, cf$contrast, md, B_18_REAL))
+        st <- all_stats(labs18d, "LFC", s0_18d)
+        perm <- unlist(run_reps18(B_18_REAL, function(r) all_stats(permute_labs(labs18d), "LFC", s0_18d)$glob, keep = c("labs18d", "s0_18d", "TOPK_MODE")))
+        Rv <- st$R[upper.tri(st$R)]
+        out <- rbind(out, data.frame(dataset = cf$dataset, contrast = cf$contrast, list = md,
+          C_min = min(st$C), C_max = max(st$C), rho_min = min(Rv), rho_max = max(Rv), T_obs = st$glob,
+          T_perm_mean = mean(perm), p_global = (1 + sum(perm <= st$glob)) / (length(perm) + 1), B = length(perm)))
+        write.csv(out, f18d2, row.names = FALSE)
+      }
+    }, finally = TOPK_MODE <- "abs")                              # back to lists ranked by |LFC|
+    print(read.csv(f18d2), digits = 3)
+  }
+
+  # ---- 18a: unequal replicate noise ----
+  if (need18(f18a2)) {
+    set.seed(20261209); out <- list()
+    for (i in seq_len(nrow(configs7))) {
+      cf <- configs7[i, ]; if (is.null(ds10[[cf$dataset]])) next
+      rl18a <- real_labs(cf$dataset, cf$contrast); labs18a <- rl18a$labs; s0_18a <- rl18a$s0; rm(rl18a)
+      gen_r <- boot_null(labs18a)
+      cat(sprintf("18a: %s %s, bootstrap test (%d draws)...\n", cf$dataset, cf$contrast, B_18_REAL))
+      st <- all_stats(labs18a, "LFC", s0_18a)
+      bt <- unlist(run_reps18(B_18_REAL, function(r) all_stats(gen_r(), "LFC", s0_18a)$glob, keep = c("gen_r", "s0_18a")))
+      out[[i]] <- data.frame(dataset = cf$dataset, contrast = cf$contrast, sd_ratio_max_min = sd_ratio_of(labs18a),
+        T_obs = st$glob, T_boot_mean = mean(bt), T_boot_q025 = quantile(bt, 0.025, names = FALSE),
+        T_boot_q975 = quantile(bt, 0.975, names = FALSE),
+        p_boot = (1 + sum(bt <= st$glob)) / (length(bt) + 1), B = length(bt))
+      write.csv(do.call(rbind, out), f18a2, row.names = FALSE)
+    }
+    print(read.csv(f18a2), digits = 3)
+  }
+  if (RUN_18A_SIM && need18(f18a1)) {
+    set.seed(20261213)
+    res18a <- if (file.exists(f18a1) && !REDO_STEP18) read.csv(f18a1, stringsAsFactors = FALSE) else NULL
+    for (cfg in list(c("MAQC", "A-B"), c("MAQC", "C-D"), c("SEQC", "A-B"))) {
+      cp_a <- par10[[paste(cfg[1], cfg[2])]]; if (is.null(cp_a)) next
+      cp_a <- prefilter(cp_a, M_REP, median(cp_a$sigma^2)); n_a <- n_rep_of[[cfg[1]]]; f_a <- sd_factors(cfg[1], cfg[2])
+      for (sn_a in c("null_real_sd", "null_real_sd_genewise", "kappa_0.5_real_sd")) {
+        if (!is.null(res18a) && any(res18a$dataset == cfg[1] & res18a$contrast == cfg[2] & res18a$scenario == sn_a)) next
+        fun_a <- function(r) {
+          kap <- if (sn_a == "kappa_0.5_real_sd") 0.5 else 0
+          one18(lapply(1:6, function(l) {
+            nz <- if (sn_a == "null_real_sd_genewise") f_a[l] * exp(rnorm(nrow(cp_a), 0, GENE_SD_CV)) else f_a[l]
+            sim_lab(cp_a, n_a, kap * cp_a$sigma, nz) }))
+        }
+        if (is.null(res18a)) {                                    # time one data set and print an estimate
+          tt <- system.time(fun_a(0))[["elapsed"]]; n_par <- max(1, N_CORES); n_run <- if (n_par > 1) R_18 else R_18_SER
+          cat(sprintf("18a: one data set took %.1f s; 18a and 18f together need roughly %.1f-%.1f h (%d cores)\n",
+                      tt, tt * n_run * 12 / n_par / 3600 * 0.7, tt * n_run * 12 / n_par / 3600 * 1.3, n_par))
+        }
+        cat(sprintf("18a: %s %s %s (%d data sets)...\n", cfg[1], cfg[2], sn_a, R_18))
+        v <- do.call(rbind, run_reps18(R_18, fun_a, keep = c("cp_a", "n_a", "f_a", "sn_a"), n_serial = R_18_SER))
+        res18a <- rbind(res18a, summ18(v, dataset = cfg[1], contrast = cfg[2], scenario = sn_a,
+                                       target_sd_ratio = max(f_a) / min(f_a)))
+        write.csv(res18a, f18a1, row.names = FALSE)                # saved after every scenario
+      }
+    }
+    print(res18a, digits = 3)
+  }
+
+  # ---- 18f: negative binomial count simulation (SEQC) ----
+  if (RUN_18F && need18(f18f) && file.exists(f_seqc) && !is.null(par10[["SEQC A-B"]])) {
+    set.seed(20261214)
+    cp_f <- par10[["SEQC A-B"]]; cp_f <- prefilter(cp_f, M_REP, median(cp_f$sigma^2))
+    cc   <- prep_seqc_counts(readRDS(f_seqc))
+    nbp  <- nb_calib(cc, cp_f$gene); rm(cc)
+    cat("18f: laboratory dispersion factors:", paste(names(nbp$d_lab), round(nbp$d_lab, 2), collapse = ", "), "\n")
+    res18f <- if (file.exists(f18f) && !REDO_STEP18) read.csv(f18f, stringsAsFactors = FALSE) else NULL
+    for (sn_f in c("null_equal_dispersion", "null_real_dispersion", "kappa_0.5")) {
+      if (!is.null(res18f) && any(res18f$scenario == sn_f)) next
+      fun_f <- function(r) {
+        dm <- if (sn_f == "null_real_dispersion") nbp$d_lab else rep(1, 6)
+        kap <- if (sn_f == "kappa_0.5") 0.5 else 0
+        one18(lapply(1:6, function(l) sim_lab_nb(nbp, n_rep_of[["SEQC"]], kap * cp_f$sigma, dm[l])))
+      }
+      cat(sprintf("18f: %s (%d data sets)...\n", sn_f, R_18))
+      v <- do.call(rbind, run_reps18(R_18, fun_f, keep = c("nbp", "cp_f", "sn_f"), n_serial = R_18_SER))
+      res18f <- rbind(res18f, summ18(v, base = "SEQC", scenario = sn_f,
+                                     dispersion_factor_max_min = if (sn_f == "null_real_dispersion") max(nbp$d_lab) / min(nbp$d_lab) else 1))
+      write.csv(res18f, f18f, row.names = FALSE)
+    }
+    print(res18f, digits = 3)
+  }
+  TOPK_MODE <- "abs"
+  cat(sprintf("step18 done. Time: %.1f min\n", as.numeric(difftime(Sys.time(), t18, units = "mins"))))
+}
+cat("step18 output files:", f18a1, f18a2, f18b, f18c, f18d1, f18d2, f18e, f18f, "\n")
