@@ -29,3 +29,10 @@ The `results` folder contains the results as CSV files.
 | step16 | Ties near the top of the ranked lists; global test with one laboratory at twice the replicate SD |
 | step17 | Replicate SD of each laboratory in the real data |
 | step18 | Revision analyses: unequal noise, zero ceilings, gene level, direction, grid bounds, count data |
+| step19 | Gene-wise bootstrap, exact T, gene-level averaging, count data with observed site SDs |
+| step20 | Centred permutation (laboratory gene offsets removed): main tests, contrasts, leave-out tests, simulation |
+| step21 | Remaining permutation analyses with the centred permutation |
+| step22 | Gene-wise bootstrap after leaving out laboratories, bootstrap parameters, Figure 5 |
+| step23 | Null distribution of T under adverse noise, bootstrap ablation, raw measures on all genes, prefilter check, Figures 2 and 3 |
+
+Where steps overlap, the later step updates the earlier one (for example, step20 and step21 repeat the permutation tests of step07, step10 and step11 with the centred permutation).
