@@ -1,8 +1,8 @@
 # =====================================================================
-# Noise-ceiling normalisation of rank-biased overlap (RBO)
-# for the between-laboratory reproducibility of ranked gene lists
+# Rank-biased overlap (RBO) of ranked gene lists from the MAQC and SEQC
+# laboratories: null distribution, noise ceilings and tests of laboratory effects
 #
-# Cumulative pipeline, step00-step18. Each step writes CSV files and
+# Cumulative pipeline, step00-step23. Each step writes CSV files and
 # is skipped when its outputs already exist (set REDO_STEPxx <- TRUE to rerun).
 # Internet access is needed only once, in step03 (data download).
 #
@@ -25,6 +25,11 @@
 # step16  ties near the top of the lists; one laboratory with twice the replicate SD
 # step17  replicate SD of each laboratory in the real data
 # step18  revision analyses: unequal noise, zero ceilings, gene level, direction, grid bounds, count data
+# step19  gene-wise bootstrap, exact T, gene-level averaging, counts with observed site SDs
+# step20  permutation after removing laboratory gene offsets: main tests, contrasts, leave-out, simulation
+# step21  remaining permutation analyses with the centred permutation
+# step22  further checks: gene-wise bootstrap after leave-out, bootstrap parameters, Figure 5 legend
+# step23  further checks: null T under adverse noise, bootstrap ablation, full-gene comparators, prefilter check
 # =====================================================================
 
 # ---- step00: folders and settings ----
@@ -1241,7 +1246,7 @@ fig3 <- function(rp, nullband) function() {
   with_side_legend(leg3, function() {
     par(mar = c(3.0, 4.6, 0.8, 0.6), mgp = c(2.8, 0.7, 0), las = 1, cex = 0.9)
     plot(NA, xlim = c(0.5, length(xs) + 0.5), ylim = range(c(0, 1.2, rr$rho_hat), na.rm = TRUE), xaxt = "n", xlab = "",
-         ylab = expression(hat(rho) == E / sqrt(C[1] * C[2])), bty = "l")
+         ylab = expression(hat(rho)), bty = "l")
     axis(1, at = xs, labels = FALSE); mtext(labs_x, side = 1, at = xs, line = 0.8, cex = 0.9 * par("cex"))
     for (i in xs) {
       nb <- nullband[nullband$label == labs_x[i], ]
@@ -1300,7 +1305,7 @@ fig4 <- function(rc) function() {
   par(pty = "m"); color_bar()
 }
 
-leg5 <- c("Random split", "Batch-balanced split", expression("Null 95% range (" * kappa * " = 0)"))
+leg5 <- c("All splits", "Batch-balanced splits", expression("Null 95% range (" * kappa * " = 0)"))
 fig5 <- function(bp, nullband) function() {
   k <- nrow(bp); xs <- seq_len(k)
   with_side_legend(leg5, function() {
@@ -2569,3 +2574,903 @@ if (!REDO_STEP18 && all(file.exists(all18))) {
   cat(sprintf("step18 done. Time: %.1f min\n", as.numeric(difftime(Sys.time(), t18, units = "mins"))))
 }
 cat("step18 output files:", f18a1, f18a2, f18b, f18c, f18d1, f18d2, f18e, f18f, "\n")
+
+# ---- step19: further revision analyses ----
+# 19a/19b bootstrap with gene- and laboratory-specific replicate SDs (simulation; real data)
+# 19c     global tests with T computed exactly over all splits and replicate combinations
+# 19d     MAQC at the gene level with probe sets averaged per gene
+# 19e     negative binomial counts with the observed site SDs and correlated genes
+REDO_STEP19 <- FALSE  # TRUE recomputes step19
+f19a <- "step19a_bootstrap_genewise_sim.csv"
+f19b <- "step19b_bootstrap_genewise_real.csv"
+f19c <- "step19c_exact_T_tests.csv"
+f19d <- "step19d_gene_level_average.csv"
+f19e <- "step19e_nb_site_sd_corr_sim.csv"
+
+boot_null_gw <- function(labs) {                                  # null model: common means, gene-by-laboratory SD (shrunken)
+  s2  <- sapply(labs, pooled_s2)
+  df  <- sapply(labs, function(l) ncol(l$A) + ncol(l$B) - 2)      # degrees of freedom of each laboratory's variance
+  sig <- sqrt(rowMeans(s2)); ok <- sig > 0 & apply(s2 > 0, 1, all)
+  f   <- apply(sqrt(s2[ok, , drop = FALSE]) / sig[ok], 2, median)
+  ls2 <- matrix(NA_real_, nrow(s2), ncol(s2))
+  for (j in seq_len(ncol(s2))) {
+    prior <- log((f[j] * sig)^2)                                  # prior: laboratory factor times pooled gene SD
+    dev   <- log(s2[, j]) - prior - (digamma(df[j] / 2) - log(df[j] / 2))   # bias-corrected deviation of log variance
+    v_smp <- trigamma(df[j] / 2)                                  # sampling variance of a log variance with df[j]
+    v_tru <- max(0, var(dev[ok]) - v_smp)                         # gene-by-laboratory variation beyond sampling noise
+    w     <- v_tru / (v_tru + v_smp)                              # shrinkage weight
+    ls2[, j] <- prior + w * ifelse(ok, dev, 0)
+  }
+  sd_gl <- sqrt(exp(ls2)); sd_gl[!is.finite(sd_gl)] <- 0
+  muA <- rowMeans(sapply(labs, function(l) rowMeans(l$A)))
+  muB <- rowMeans(sapply(labs, function(l) rowMeans(l$B)))
+  nA  <- sapply(labs, function(l) ncol(l$A)); nB <- sapply(labs, function(l) ncol(l$B))
+  nm  <- names(labs); G <- length(sig)
+  rm(labs, s2, ls2)
+  function() setNames(lapply(seq_along(nA), function(i)
+    list(A = muA + sd_gl[, i] * matrix(rnorm(G * nA[i]), G),
+         B = muB + sd_gl[, i] * matrix(rnorm(G * nB[i]), G))), nm)
+}
+
+one19 <- function(labs_s) {                                       # one simulated data set: gene-wise bootstrap test
+  obs  <- glob_stat_n(labs_s, SPL10, BTW10)
+  gen  <- boot_null_gw(labs_s)
+  boot <- replicate(B_18, glob_stat_n(gen(), SPL10, BTW10))
+  c(T_rho = obs, p_boot_gw = (1 + sum(boot <= obs, na.rm = TRUE)) / (B_18 + 1), sd_ratio = sd_ratio_of(labs_s))
+}
+
+exact_stats <- function(labs) {                                   # T and T_E over all splits and replicate combinations
+  LC <- lapply(labs, lab_cache)
+  Cv <- sapply(names(labs), function(l) ceiling_all(labs[[l]], LC[[l]])[["C"]])
+  pr <- combn(seq_along(labs), 2); r <- e <- numeric(ncol(pr))
+  for (j in seq_len(ncol(pr))) {
+    a <- pr[1, j]; b <- pr[2, j]
+    e[j] <- between_all(LC[[a]], LC[[b]]); r[j] <- e[j] / sqrt(Cv[a] * Cv[b])
+  }
+  c(T = mean(r), T_E = mean(e), C_min = min(Cv), C_max = max(Cv))
+}
+
+sim_lab_nb2 <- function(nb, n, b_sd, dmult, extra, Lmat) {       # NB laboratory with extra (correlated) noise on log2 means
+  G <- length(nb$pA); b <- rnorm(G, 0, b_sd)
+  one <- function(p, sgn) {
+    lib <- nb$Lm * exp(rnorm(n, 0, 0.1))
+    e   <- sqrt(0.5) * matrix(rnorm(G * n), G) + sqrt(0.5) * Lmat %*% matrix(rnorm(5 * n), 5)   # half from five latent factors
+    mu  <- outer(p * 2^(sgn * b / 2), lib) * 2^(extra * e)
+    C   <- matrix(rnbinom(G * n, size = 1 / (nb$disp * dmult), mu = mu), G)
+    log2(t(t(C + 2) / (lib + 4)) * 1e6)
+  }
+  list(A = one(nb$pA, 1), B = one(nb$pB, -1))
+}
+
+one19e <- function(labs_s) {                                      # all four tests on one simulated data set
+  obs  <- glob_stat2_n(labs_s, SPL10, BTW10)
+  perm <- replicate(B_18, glob_stat2_n(permute_labs(labs_s), SPL10, BTW10))
+  g1 <- boot_null(labs_s);    b1 <- replicate(B_18, glob_stat_n(g1(), SPL10, BTW10))
+  g2 <- boot_null_gw(labs_s); b2 <- replicate(B_18, glob_stat_n(g2(), SPL10, BTW10))
+  pv <- function(x, o) (1 + sum(x <= o, na.rm = TRUE)) / (B_18 + 1)
+  c(T_rho = obs[["rho"]], p_perm_rho = pv(perm["rho", ], obs[["rho"]]), p_perm_E = pv(perm["E", ], obs[["E"]]),
+    p_boot = pv(b1, obs[["rho"]]), p_boot_gw = pv(b2, obs[["rho"]]), sd_ratio = sd_ratio_of(labs_s))
+}
+
+if (!REDO_STEP19 && all(file.exists(c(f19a, f19b, f19c, f19d, f19e)))) {
+  cat("step19 outputs exist, skipping (set REDO_STEP19 <- TRUE to rerun).\n")
+} else {
+  t19 <- Sys.time()
+  par10 <- readRDS(f_par); ds10 <- list()
+  if (file.exists(f_maqc)) ds10$MAQC <- prep_maqc(readRDS(f_maqc))
+  if (file.exists(f_seqc)) ds10$SEQC <- prep_seqc(readRDS(f_seqc))
+
+  # ---- 19a: level and power in the scenarios of step18a ----
+  if (REDO_STEP19 || !file.exists(f19a)) {
+    set.seed(20261215)
+    res19 <- if (file.exists(f19a) && !REDO_STEP19) read.csv(f19a, stringsAsFactors = FALSE) else NULL
+    for (cfg in list(c("MAQC", "A-B"), c("MAQC", "C-D"), c("SEQC", "A-B"))) {
+      cp_a <- par10[[paste(cfg[1], cfg[2])]]; if (is.null(cp_a)) next
+      cp_a <- prefilter(cp_a, M_REP, median(cp_a$sigma^2)); n_a <- n_rep_of[[cfg[1]]]; f_a <- sd_factors(cfg[1], cfg[2])
+      for (sn_a in c("null_real_sd", "null_real_sd_genewise", "kappa_0.5_real_sd")) {
+        if (!is.null(res19) && any(res19$dataset == cfg[1] & res19$contrast == cfg[2] & res19$scenario == sn_a)) next
+        fun_19 <- function(r) {
+          kap <- if (sn_a == "kappa_0.5_real_sd") 0.5 else 0
+          one19(lapply(1:6, function(l) {
+            nz <- if (sn_a == "null_real_sd_genewise") f_a[l] * exp(rnorm(nrow(cp_a), 0, GENE_SD_CV)) else f_a[l]
+            sim_lab(cp_a, n_a, kap * cp_a$sigma, nz) }))
+        }
+        if (is.null(res19)) {                                     # time one data set and print an estimate
+          tt <- system.time(fun_19(0))[["elapsed"]]; n_par <- max(1, N_CORES); n_run <- if (n_par > 1) R_18 else R_18_SER
+          cat(sprintf("19a: one data set took %.1f s; 19a needs roughly %.0f-%.0f min (%d cores)\n",
+                      tt, tt * n_run * 9 / n_par / 60 * 0.7, tt * n_run * 9 / n_par / 60 * 1.3, n_par))
+        }
+        cat(sprintf("19a: %s %s %s (%d data sets)...\n", cfg[1], cfg[2], sn_a, R_18))
+        v <- do.call(rbind, run_reps18(R_18, fun_19, keep = c("cp_a", "n_a", "f_a", "sn_a"), n_serial = R_18_SER))
+        res19 <- rbind(res19, data.frame(dataset = cfg[1], contrast = cfg[2], scenario = sn_a, target_sd_ratio = max(f_a) / min(f_a),
+          n_sim = nrow(v), B = B_18, mean_sd_ratio = mean(v[, "sd_ratio"]), mean_T_rho = mean(v[, "T_rho"]),
+          reject05_boot_gw = mean(v[, "p_boot_gw"] <= 0.05), reject10_boot_gw = mean(v[, "p_boot_gw"] <= 0.10)))
+        write.csv(res19, f19a, row.names = FALSE)                  # saved after every scenario
+      }
+    }
+    print(res19, digits = 3)
+  }
+
+  # ---- 19b: real data ----
+  if (REDO_STEP19 || !file.exists(f19b)) {
+    set.seed(20261216); out <- list()
+    for (i in seq_len(nrow(configs7))) {
+      cf <- configs7[i, ]; if (is.null(ds10[[cf$dataset]])) next
+      rl19 <- real_labs(cf$dataset, cf$contrast); labs19 <- rl19$labs; s0_19 <- rl19$s0; rm(rl19)
+      gen_gw <- boot_null_gw(labs19)
+      cat(sprintf("19b: %s %s, gene-wise bootstrap (%d draws)...\n", cf$dataset, cf$contrast, B_18_REAL))
+      st <- all_stats(labs19, "LFC", s0_19)
+      bt <- unlist(run_reps18(B_18_REAL, function(r) all_stats(gen_gw(), "LFC", s0_19)$glob, keep = c("gen_gw", "s0_19")))
+      out[[i]] <- data.frame(dataset = cf$dataset, contrast = cf$contrast, T_obs = st$glob, T_boot_mean = mean(bt),
+        T_boot_q025 = quantile(bt, 0.025, names = FALSE), T_boot_q975 = quantile(bt, 0.975, names = FALSE),
+        p_boot_gw = (1 + sum(bt <= st$glob)) / (length(bt) + 1), B = length(bt))
+      write.csv(do.call(rbind, out), f19b, row.names = FALSE)
+    }
+    print(read.csv(f19b), digits = 3)
+  }
+
+  # ---- 19c: global tests with T computed exactly over all splits ----
+  if (REDO_STEP19 || !file.exists(f19c)) {
+    set.seed(20261217)
+    out <- if (file.exists(f19c) && !REDO_STEP19) read.csv(f19c, stringsAsFactors = FALSE) else NULL
+    for (i in seq_len(nrow(configs7))) {
+      cf <- configs7[i, ]; if (is.null(ds10[[cf$dataset]])) next
+      if (!is.null(out) && any(out$dataset == cf$dataset & out$contrast == cf$contrast)) next
+      rl19c <- real_labs(cf$dataset, cf$contrast); labs19c <- rl19c$labs; rm(rl19c)
+      cat(sprintf("19c: %s %s, exact T, %d permutations...\n", cf$dataset, cf$contrast, B_18_REAL))
+      st <- exact_stats(labs19c)
+      pm <- do.call(rbind, run_reps18(B_18_REAL, function(r) exact_stats(permute_labs(labs19c)), keep = "labs19c"))
+      out <- rbind(out, data.frame(dataset = cf$dataset, contrast = cf$contrast, C_min = st[["C_min"]], C_max = st[["C_max"]],
+        T_obs = st[["T"]], T_perm_mean = mean(pm[, "T"]), p_global = (1 + sum(pm[, "T"] <= st[["T"]])) / (nrow(pm) + 1),
+        T_E_obs = st[["T_E"]], p_raw_E = (1 + sum(pm[, "T_E"] <= st[["T_E"]])) / (nrow(pm) + 1), B = nrow(pm)))
+      write.csv(out, f19c, row.names = FALSE)
+    }
+    print(read.csv(f19c), digits = 3)
+  }
+
+  # ---- 19d: MAQC gene level, probe sets averaged per gene ----
+  if ((REDO_STEP19 || !file.exists(f19d)) && !is.null(ds10$MAQC) && file.exists(f18c0)) {
+    set.seed(20261218)
+    labs0 <- ds10$MAQC; ids <- rownames(labs0[[1]]$A)
+    an <- read.csv(f18c0, colClasses = "character"); an <- an[match(ids, an$probe), ]
+    ok <- !is.na(an$entrez) & an$entrez != ""
+    grp <- factor(an$entrez[ok])
+    avg <- function(X) { M <- rowsum(X[ok, , drop = FALSE], grp) / as.vector(table(grp)); M }   # mean over the probe sets of a gene
+    labs_ga <- lapply(labs0, function(l) lapply(l, avg))
+    out <- list()
+    for (ct in c("A-B", "C-D")) {
+      g <- strsplit(ct, "-")[[1]]; s0 <- median(par10[[paste("MAQC", ct)]]$sigma^2)
+      keep <- prefilter_real(labs_ga, g[1], g[2], s0)
+      labs19d <- lapply(labs_ga, sub_lab, g1 = g[1], g2 = g[2], keep = keep)
+      cat(sprintf("19d: MAQC %s, probe sets averaged per gene, %d permutations...\n", ct, B_18_REAL))
+      st <- all_stats(labs19d, "LFC", s0)
+      perm <- unlist(run_reps18(B_18_REAL, function(r) all_stats(permute_labs(labs19d), "LFC", s0)$glob, keep = c("labs19d", "s0")))
+      out[[ct]] <- data.frame(dataset = "MAQC", contrast = ct, level = "gene, probe sets averaged", n_features = nrow(labs_ga[[1]]$A),
+        C_min = min(st$C), C_max = max(st$C), T_obs = st$glob, T_perm_mean = mean(perm),
+        p_global = (1 + sum(perm <= st$glob)) / (length(perm) + 1), B = length(perm))
+      write.csv(do.call(rbind, out), f19d, row.names = FALSE)
+    }
+    print(read.csv(f19d), digits = 3)
+  }
+
+  # ---- 19e: negative binomial counts with the observed site SDs and correlated genes ----
+  if ((REDO_STEP19 || !file.exists(f19e)) && file.exists(f_seqc) && !is.null(par10[["SEQC A-B"]])) {
+    set.seed(20261219)
+    cp_e <- par10[["SEQC A-B"]]; cp_e <- prefilter(cp_e, M_REP, median(cp_e$sigma^2))
+    cc   <- prep_seqc_counts(readRDS(f_seqc)); nbe <- nb_calib(cc, cp_e$gene); rm(cc)
+    s17  <- if (file.exists(f17)) read.csv(f17) else NULL
+    tgt  <- if (!is.null(s17)) s17$median_sd[s17$dataset == "SEQC" & s17$contrast == "A-B"] else NULL
+    if (length(tgt) != 6) tgt <- c(0.2343, 0.3082, 0.3986, 0.1760, 0.6332, 0.1438)          # observed median SDs, AGR ... NVS
+    G_e  <- length(nbe$pA); L0 <- matrix(0, G_e, 5)
+    dm_grid <- exp(seq(log(0.01), log(100), length.out = 25))                          # dispersion multipliers (pilot)
+    base_g  <- cummax(sapply(dm_grid, function(dm) median(sqrt(pooled_s2(
+      sim_lab_nb2(nbe, n_rep_of[["SEQC"]], 0, dm, 0, L0))))))                            # median log2 SD from counts alone
+    half <- tgt / sqrt(2)                                                                # half of each site's variance from counts
+    dm_e <- sapply(half, function(h) if (h <= base_g[1]) dm_grid[1] else if (h >= max(base_g)) max(dm_grid) else
+      exp(approx(base_g, log(dm_grid), h, ties = "ordered")$y))
+    base  <- sapply(dm_e, function(dm) median(sqrt(pooled_s2(sim_lab_nb2(nbe, n_rep_of[["SEQC"]], 0, dm, 0, L0)))))
+    extra <- sqrt(pmax(0, tgt^2 - base^2))                                              # rest from correlated extra noise
+    cat("19e: dispersion multipliers", paste(signif(dm_e, 2), collapse = ", "), "| count-only SDs",
+        paste(round(base, 3), collapse = ", "), "| extra SDs", paste(round(extra, 3), collapse = ", "), "\n")
+    res19e <- if (file.exists(f19e) && !REDO_STEP19) read.csv(f19e, stringsAsFactors = FALSE) else NULL
+    for (sn_e in c("null_observed_sd_corr", "kappa_0.5_observed_sd_corr")) {
+      if (!is.null(res19e) && any(res19e$scenario == sn_e)) next
+      fun_e <- function(r) {
+        Lmat <- matrix(rnorm(G_e * 5, 0, sqrt(1 / 5)), G_e)
+        kap <- if (sn_e == "kappa_0.5_observed_sd_corr") 0.5 else 0
+        one19e(lapply(1:6, function(l) sim_lab_nb2(nbe, n_rep_of[["SEQC"]], kap * cp_e$sigma, dm_e[l], extra[l], Lmat)))
+      }
+      cat(sprintf("19e: %s (%d data sets)...\n", sn_e, R_18))
+      v <- do.call(rbind, run_reps18(R_18, fun_e, keep = c("nbe", "cp_e", "extra", "dm_e", "G_e", "sn_e"), n_serial = R_18_SER))
+      res19e <- rbind(res19e, data.frame(base = "SEQC", scenario = sn_e, target_sd_ratio = max(tgt) / min(tgt), n_sim = nrow(v), B = B_18,
+        mean_sd_ratio = mean(v[, "sd_ratio"]), mean_T_rho = mean(v[, "T_rho"]),
+        reject05_perm_rho = mean(v[, "p_perm_rho"] <= 0.05), reject05_perm_E = mean(v[, "p_perm_E"] <= 0.05),
+        reject05_boot = mean(v[, "p_boot"] <= 0.05), reject05_boot_gw = mean(v[, "p_boot_gw"] <= 0.05),
+        reject10_perm_rho = mean(v[, "p_perm_rho"] <= 0.10), reject10_perm_E = mean(v[, "p_perm_E"] <= 0.10),
+        reject10_boot = mean(v[, "p_boot"] <= 0.10), reject10_boot_gw = mean(v[, "p_boot_gw"] <= 0.10)))
+      write.csv(res19e, f19e, row.names = FALSE)
+    }
+    print(res19e, digits = 3)
+  }
+  cat(sprintf("step19 done. Time: %.1f min\n", as.numeric(difftime(Sys.time(), t19, units = "mins"))))
+}
+cat("step19 output files:", f19a, f19b, f19c, f19d, f19e, "\n")
+
+# ---- step20: permutation after removing laboratory-specific gene offsets ----
+# Replicates of samples A and B are permuted separately, so a permuted laboratory can mix the gene offsets of
+# different laboratories (offsets shared by both samples cancel in the observed fold changes but not in permuted
+# ones). Centring each laboratory's genes over all its arrays removes these offsets and leaves the observed
+# fold changes, lists and statistics unchanged.
+# 20a global tests with exact T (centred permutation; B = 1,999), with laboratory-wise contrasts
+# 20b laboratory-wise contrasts from the same permutations
+# 20c leave-out tests with exact T (centred permutation; B = 999)
+# 20d size of the laboratory offsets in the real data
+# 20e simulation with laboratory offsets: permutation with and without centring
+REDO_STEP20 <- FALSE  # TRUE recomputes step20
+B_20_MAIN   <- 1999   # permutations for the main tests, as in Table 2
+f20a <- "step20a_centred_global_tests.csv"
+f20b <- "step20b_centred_lab_contrasts.csv"
+f20c <- "step20c_centred_leave_out.csv"
+f20d <- "step20d_offset_size.csv"
+f20e <- "step20e_offset_sim.csv"
+
+center_labs <- function(labs) lapply(labs, function(l) {          # remove each laboratory's gene means over all its arrays
+  m <- rowMeans(cbind(l$A, l$B)); list(A = l$A - m, B = l$B - m)
+})
+
+exact_stats_R <- function(labs) {                                 # exact T, T_E and laboratory-wise contrasts
+  LC <- lapply(labs, lab_cache); L <- length(labs)
+  Cv <- sapply(names(labs), function(l) ceiling_all(labs[[l]], LC[[l]])[["C"]])
+  R <- E <- matrix(NA_real_, L, L)
+  for (i in 1:(L - 1)) for (j in (i + 1):L) {
+    E[i, j] <- E[j, i] <- between_all(LC[[i]], LC[[j]]); R[i, j] <- R[j, i] <- E[i, j] / sqrt(Cv[i] * Cv[j])
+  }
+  up <- upper.tri(R)
+  con <- sapply(1:L, function(l) { own <- c(R[l, -l]); oth <- R[-l, -l][upper.tri(R[-l, -l])]; mean(own) - mean(oth) })
+  c(T = mean(R[up]), T_E = mean(E[up]), setNames(con, paste0("con_", seq_len(L))), setNames(Cv, paste0("C_", seq_len(L))))
+}
+
+offset_size <- function(labs) {                                   # SD of laboratory gene offsets relative to replicate SD
+  s2  <- sapply(labs, pooled_s2); n <- sapply(labs, function(l) ncol(l$A) + ncol(l$B))
+  m   <- sapply(labs, function(l) rowMeans(cbind(l$A, l$B)))
+  vb  <- apply(m, 1, var)                                         # between-laboratory variance of gene means
+  vn  <- rowMeans(t(t(s2) / n))                                   # part expected from replicate noise
+  sig2 <- rowMeans(s2)
+  sqrt(max(0, median((vb - vn) / sig2)))
+}
+
+if (!REDO_STEP20 && all(file.exists(c(f20a, f20b, f20c, f20d, f20e)))) {
+  cat("step20 outputs exist, skipping (set REDO_STEP20 <- TRUE to rerun).\n")
+} else {
+  t20 <- Sys.time()
+  par10 <- readRDS(f_par); ds10 <- list()
+  if (file.exists(f_maqc)) ds10$MAQC <- prep_maqc(readRDS(f_maqc))
+  if (file.exists(f_seqc)) ds10$SEQC <- prep_seqc(readRDS(f_seqc))
+  cfg20 <- rbind(configs7, data.frame(dataset = "SEQC", contrast = "C-D", ranking = "LFC"))
+
+  # ---- 20d: size of the laboratory offsets ----
+  if (REDO_STEP20 || !file.exists(f20d)) {
+    out <- list()
+    for (i in seq_len(nrow(cfg20))) {
+      cf <- cfg20[i, ]; if (is.null(ds10[[cf$dataset]])) next
+      rl <- real_labs(cf$dataset, cf$contrast)
+      out[[i]] <- data.frame(dataset = cf$dataset, contrast = cf$contrast, offset_sd_over_replicate_sd = offset_size(rl$labs))
+    }
+    write.csv(do.call(rbind, out), f20d, row.names = FALSE); print(read.csv(f20d), digits = 3)
+  }
+
+  # ---- 20a/20b: main global tests and laboratory-wise contrasts ----
+  if (REDO_STEP20 || !file.exists(f20a) || !file.exists(f20b)) {
+    set.seed(20261220)
+    oa <- if (file.exists(f20a) && !REDO_STEP20) read.csv(f20a, stringsAsFactors = FALSE) else NULL
+    ob <- if (file.exists(f20b) && !REDO_STEP20) read.csv(f20b, stringsAsFactors = FALSE) else NULL
+    for (i in seq_len(nrow(cfg20))) {
+      cf <- cfg20[i, ]; if (is.null(ds10[[cf$dataset]])) next
+      if (!is.null(oa) && any(oa$dataset == cf$dataset & oa$contrast == cf$contrast)) next
+      rl20 <- real_labs(cf$dataset, cf$contrast); labs20 <- rl20$labs; rm(rl20)
+      labs20c <- center_labs(labs20)
+      cat(sprintf("20a: %s %s, exact T, centred permutation, %d permutations...\n", cf$dataset, cf$contrast, B_20_MAIN))
+      st <- exact_stats_R(labs20)
+      pm <- do.call(rbind, run_reps18(B_20_MAIN, function(r) exact_stats_R(permute_labs(labs20c)), keep = "labs20c"))
+      fin <- is.finite(pm[, "T"])
+      oa <- rbind(oa, data.frame(dataset = cf$dataset, contrast = cf$contrast, C_min = min(st[grep("^C_", names(st))]),
+        C_max = max(st[grep("^C_", names(st))]), T_obs = st[["T"]],
+        T_perm_mean = if (all(fin)) mean(pm[, "T"]) else NA, T_perm_q025 = quantile(pm[fin, "T"], 0.025, names = FALSE),
+        T_perm_q975 = quantile(pm[fin, "T"], 0.975, names = FALSE), n_perm_infinite = sum(!fin),
+        p_global = (1 + sum(pm[, "T"] <= st[["T"]], na.rm = TRUE)) / (nrow(pm) + 1),
+        T_E_obs = st[["T_E"]], p_raw_E = (1 + sum(pm[, "T_E"] <= st[["T_E"]])) / (nrow(pm) + 1), B = nrow(pm)))
+      write.csv(oa, f20a, row.names = FALSE)
+      con_obs <- st[grep("^con_", names(st))]
+      p_con <- sapply(seq_along(con_obs), function(j) {
+        x <- pm[, paste0("con_", j)]; (1 + sum(x <= con_obs[j], na.rm = TRUE)) / (sum(!is.na(x)) + 1) })
+      ob <- rbind(ob, data.frame(dataset = cf$dataset, contrast = cf$contrast, laboratory = names(labs20),
+        ceiling = st[grep("^C_", names(st))], contrast_obs = con_obs, p = p_con, p_BH = p.adjust(p_con, "BH"), B = nrow(pm)))
+      write.csv(ob, f20b, row.names = FALSE)
+    }
+    print(read.csv(f20a), digits = 3); print(read.csv(f20b), digits = 3)
+  }
+
+  # ---- 20c: leave-out tests ----
+  if (REDO_STEP20 || !file.exists(f20c)) {
+    set.seed(20261221)
+    oc <- if (file.exists(f20c) && !REDO_STEP20) read.csv(f20c, stringsAsFactors = FALSE) else NULL
+    drops <- list(list("MAQC", "A-B", c("lab1")), list("MAQC", "A-B", c("lab2")), list("MAQC", "A-B", c("lab3")),
+                  list("MAQC", "A-B", c("lab4")), list("MAQC", "A-B", c("lab5")), list("MAQC", "A-B", c("lab6")),
+                  list("MAQC", "A-B", c("lab1", "lab6")),
+                  list("MAQC", "C-D", c("lab1")), list("MAQC", "C-D", c("lab2")), list("MAQC", "C-D", c("lab3")),
+                  list("MAQC", "C-D", c("lab4")), list("MAQC", "C-D", c("lab5")), list("MAQC", "C-D", c("lab6")),
+                  list("MAQC", "C-D", c("lab1", "lab6")), list("SEQC", "A-B", c("MAY")))
+    for (dr in drops) {
+      lbl <- paste(dr[[3]], collapse = " and ")
+      if (is.null(ds10[[dr[[1]]]])) next
+      if (!is.null(oc) && any(oc$dataset == dr[[1]] & oc$contrast == dr[[2]] & oc$excluded == lbl)) next
+      rl20 <- real_labs(dr[[1]], dr[[2]]); labs20 <- rl20$labs[setdiff(names(rl20$labs), dr[[3]])]; rm(rl20)
+      if (length(labs20) < 3) next
+      labs20c <- center_labs(labs20)
+      cat(sprintf("20c: %s %s without %s, %d permutations...\n", dr[[1]], dr[[2]], lbl, B_18_REAL))
+      st <- exact_stats_R(labs20)
+      pm <- do.call(rbind, run_reps18(B_18_REAL, function(r) exact_stats_R(permute_labs(labs20c)), keep = "labs20c"))
+      oc <- rbind(oc, data.frame(dataset = dr[[1]], contrast = dr[[2]], excluded = lbl, labs = length(labs20), T_obs = st[["T"]],
+        T_perm_mean = mean(pm[is.finite(pm[, "T"]), "T"]), p = (1 + sum(pm[, "T"] <= st[["T"]], na.rm = TRUE)) / (nrow(pm) + 1),
+        B = nrow(pm)))
+      write.csv(oc, f20c, row.names = FALSE)
+    }
+    print(read.csv(f20c), digits = 3)
+  }
+
+  # ---- 20e: simulation with laboratory offsets ----
+  if (REDO_STEP20 || !file.exists(f20e)) {
+    set.seed(20261222)
+    om <- if (file.exists(f20d)) read.csv(f20d) else NULL
+    res20 <- if (file.exists(f20e) && !REDO_STEP20) read.csv(f20e, stringsAsFactors = FALSE) else NULL
+    for (cfg in list(c("MAQC", "A-B"), c("MAQC", "C-D"), c("SEQC", "A-B"))) {
+      cp_o <- par10[[paste(cfg[1], cfg[2])]]; if (is.null(cp_o)) next
+      cp_o <- prefilter(cp_o, M_REP, median(cp_o$sigma^2)); n_o <- n_rep_of[[cfg[1]]]
+      w_o <- if (!is.null(om)) om$offset_sd_over_replicate_sd[om$dataset == cfg[1] & om$contrast == cfg[2]] else numeric(0)
+      if (length(w_o) != 1 || !is.finite(w_o) || w_o <= 0) w_o <- 1
+      for (sn_o in c("null_offsets", "kappa_0.5_offsets")) {
+        if (!is.null(res20) && any(res20$dataset == cfg[1] & res20$contrast == cfg[2] & res20$scenario == sn_o)) next
+        fun_o <- function(r) {
+          kap <- if (sn_o == "kappa_0.5_offsets") 0.5 else 0
+          labs_s <- lapply(1:6, function(l) {
+            x <- sim_lab(cp_o, n_o, kap * cp_o$sigma, 1); o <- rnorm(nrow(cp_o), 0, w_o * cp_o$sigma)
+            list(A = x$A + o, B = x$B + o) })                     # offset shared by both samples of the laboratory
+          labs_c <- center_labs(labs_s)
+          obs <- glob_stat2_n(labs_s, SPL10, BTW10)
+          p1 <- replicate(B_18, glob_stat2_n(permute_labs(labs_s), SPL10, BTW10))
+          p2 <- replicate(B_18, glob_stat2_n(permute_labs(labs_c), SPL10, BTW10))
+          pv <- function(x, o) (1 + sum(x <= o, na.rm = TRUE)) / (B_18 + 1)
+          c(T_rho = obs[["rho"]], p_rho_plain = pv(p1["rho", ], obs[["rho"]]), p_rho_centred = pv(p2["rho", ], obs[["rho"]]),
+            p_E_plain = pv(p1["E", ], obs[["E"]]), p_E_centred = pv(p2["E", ], obs[["E"]]))
+        }
+        cat(sprintf("20e: %s %s %s (offset SD %.2f x replicate SD, %d data sets)...\n", cfg[1], cfg[2], sn_o, w_o, R_18))
+        v <- do.call(rbind, run_reps18(R_18, fun_o, keep = c("cp_o", "n_o", "w_o", "sn_o"), n_serial = R_18_SER))
+        res20 <- rbind(res20, data.frame(dataset = cfg[1], contrast = cfg[2], scenario = sn_o, offset_sd = w_o, n_sim = nrow(v), B = B_18,
+          mean_T_rho = mean(v[, "T_rho"]),
+          reject05_rho_plain = mean(v[, "p_rho_plain"] <= 0.05), reject05_rho_centred = mean(v[, "p_rho_centred"] <= 0.05),
+          reject05_E_plain = mean(v[, "p_E_plain"] <= 0.05), reject05_E_centred = mean(v[, "p_E_centred"] <= 0.05),
+          reject10_rho_plain = mean(v[, "p_rho_plain"] <= 0.10), reject10_rho_centred = mean(v[, "p_rho_centred"] <= 0.10),
+          reject10_E_plain = mean(v[, "p_E_plain"] <= 0.10), reject10_E_centred = mean(v[, "p_E_centred"] <= 0.10)))
+        write.csv(res20, f20e, row.names = FALSE)
+      }
+    }
+    print(res20, digits = 3)
+  }
+  cat(sprintf("step20 done. Time: %.1f min\n", as.numeric(difftime(Sys.time(), t20, units = "mins"))))
+}
+cat("step20 output files:", f20a, f20b, f20c, f20d, f20e, "\n")
+
+# ---- step21: remaining permutation analyses with the centred permutation of step20 ----
+# All real-data tests use T computed exactly over all splits; simulations use 15 splits and draws per laboratory.
+# Simulated laboratories have no gene offsets; centring removes such offsets exactly, so the results also hold with offsets.
+# 21a k / persistence sensitivity (B = 999)
+# 21b MAQC at the gene level: highest-intensity probe set and average of probe sets (B = 999)
+# 21c separate up- and down-regulated lists (B = 999)
+# 21d unequal replicate noise at the observed SD ratios (scenarios of step18a)
+# 21e negative binomial counts (scenarios of step18f and step19e)
+REDO_STEP21 <- FALSE  # TRUE recomputes step21
+f21a <- "step21a_centred_kp_sensitivity.csv"
+f21b <- "step21b_centred_gene_level.csv"
+f21c <- "step21c_centred_up_down.csv"
+f21d <- "step21d_centred_hetero_noise_sim.csv"
+f21e <- "step21e_centred_nb_sim.csv"
+n21 <- c(a = 12, b = 4, c = 6, d = 12, e = 5)                    # rows of a complete output file
+rows_of <- function(f) if (file.exists(f)) tryCatch(nrow(read.csv(f)), error = function(e) 0) else 0
+need21 <- function(f) REDO_STEP21 || rows_of(f) < n21[[sub("^step21([a-e]).*", "\\1", f)]]   # missing or incomplete
+
+centred_exact_test <- function(labs, B) {                         # exact T and its centred permutation p-value
+  st <- exact_stats_R(labs)
+  assign("labs21c", center_labs(labs), envir = globalenv())    # global, so parallel workers receive it
+  pm <- do.call(rbind, run_reps18(B, function(r) exact_stats_R(permute_labs(labs21c)),
+                                  keep = c("labs21c", "K_LIST", "P_RBO", "TOPK_MODE")))
+  fin <- is.finite(pm[, "T"])
+  data.frame(C_min = min(st[grep("^C_", names(st))]), C_max = max(st[grep("^C_", names(st))]), T_obs = st[["T"]],
+             T_perm_mean = mean(pm[fin, "T"]), p = (1 + sum(pm[, "T"] <= st[["T"]], na.rm = TRUE)) / (nrow(pm) + 1), B = nrow(pm))
+}
+
+one21 <- function(labs_s) {                                       # one simulated data set: centred permutation test on rho
+  obs <- glob_stat_n(labs_s, SPL10, BTW10); labs_c <- center_labs(labs_s)
+  pm  <- replicate(B_18, glob_stat_n(permute_labs(labs_c), SPL10, BTW10))
+  c(T_rho = obs, p_centred = (1 + sum(pm <= obs, na.rm = TRUE)) / (B_18 + 1), sd_ratio = sd_ratio_of(labs_s))
+}
+summ21 <- function(v, ...) data.frame(..., n_sim = nrow(v), B = B_18, mean_sd_ratio = mean(v[, "sd_ratio"]),
+  mean_T_rho = mean(v[, "T_rho"]), reject05_centred = mean(v[, "p_centred"] <= 0.05), reject10_centred = mean(v[, "p_centred"] <= 0.10))
+
+if (!REDO_STEP21 && !any(sapply(c(f21a, f21b, f21c, f21d, f21e), need21))) {
+  cat("step21 outputs exist, skipping (set REDO_STEP21 <- TRUE to rerun).\n")
+} else {
+  t21 <- Sys.time()
+  par10 <- readRDS(f_par); ds10 <- list()
+  if (file.exists(f_maqc)) ds10$MAQC <- prep_maqc(readRDS(f_maqc))
+  if (file.exists(f_seqc)) ds10$SEQC <- prep_seqc(readRDS(f_seqc))
+
+  # ---- 21a: list length k and persistence ----
+  if (need21(f21a)) {
+    set.seed(20261223)
+    out <- if (file.exists(f21a) && !REDO_STEP21) read.csv(f21a, stringsAsFactors = FALSE) else NULL
+    kp <- list(c(50, 0.98), c(200, 0.98), c(100, 0.90), c(100, 0.95))
+    tryCatch({
+      for (i in seq_len(nrow(configs7))) for (v in kp) {
+        cf <- configs7[i, ]; if (is.null(ds10[[cf$dataset]])) next
+        if (!is.null(out) && any(out$dataset == cf$dataset & out$contrast == cf$contrast & out$k == v[1] & abs(out$p_rbo - v[2]) < 1e-9)) next
+        K_LIST <- v[1]; P_RBO <- v[2]
+        labs21 <- real_labs(cf$dataset, cf$contrast)$labs
+        cat(sprintf("21a: %s %s, k = %d, persistence = %.2f, %d permutations...\n", cf$dataset, cf$contrast, v[1], v[2], B_18_REAL))
+        out <- rbind(out, cbind(data.frame(dataset = cf$dataset, contrast = cf$contrast, k = v[1], p_rbo = v[2]),
+                                centred_exact_test(labs21, B_18_REAL)))
+        write.csv(out, f21a, row.names = FALSE)
+      }
+    }, finally = { K_LIST <- 100; P_RBO <- 0.98 })                # back to the main settings
+    print(read.csv(f21a), digits = 3)
+  }
+
+  # ---- 21b: MAQC gene level, two collapsing rules ----
+  if (need21(f21b) && !is.null(ds10$MAQC) && file.exists(f18c0)) {
+    set.seed(20261224)
+    labs0 <- ds10$MAQC; ids <- rownames(labs0[[1]]$A)
+    an <- read.csv(f18c0, colClasses = "character"); an <- an[match(ids, an$probe), ]
+    ok <- !is.na(an$entrez) & an$entrez != ""
+    am <- rowMeans(do.call(cbind, lapply(labs0, function(l) do.call(cbind, l))))
+    idx <- which(ok); idx <- idx[order(-am[idx])]; rep_probe <- sort(idx[!duplicated(an$entrez[idx])])
+    grp <- factor(an$entrez[ok])
+    rules <- list("highest-intensity probe set" = function(X) X[rep_probe, , drop = FALSE],
+                  "probe sets averaged" = function(X) rowsum(X[ok, , drop = FALSE], grp) / as.vector(table(grp)))
+    out <- list()
+    for (rn in names(rules)) {
+      labs_g <- lapply(labs0, function(l) lapply(l, rules[[rn]]))
+      for (ct in c("A-B", "C-D")) {
+        g <- strsplit(ct, "-")[[1]]; s0 <- median(par10[[paste("MAQC", ct)]]$sigma^2)
+        keep <- prefilter_real(labs_g, g[1], g[2], s0)
+        labs21 <- lapply(labs_g, sub_lab, g1 = g[1], g2 = g[2], keep = keep)
+        cat(sprintf("21b: MAQC %s, %s, %d permutations...\n", ct, rn, B_18_REAL))
+        out[[length(out) + 1]] <- cbind(data.frame(dataset = "MAQC", contrast = ct, rule = rn, n_features = nrow(labs_g[[1]]$A)),
+                                        centred_exact_test(labs21, B_18_REAL))
+        write.csv(do.call(rbind, out), f21b, row.names = FALSE)
+      }
+    }
+    print(read.csv(f21b), digits = 3)
+  }
+
+  # ---- 21c: up- and down-regulated lists ----
+  if (need21(f21c)) {
+    set.seed(20261225)
+    out <- if (file.exists(f21c) && !REDO_STEP21) read.csv(f21c, stringsAsFactors = FALSE) else NULL
+    tryCatch({
+      for (i in seq_len(nrow(configs7))) for (md in c("up", "down")) {
+        cf <- configs7[i, ]; if (is.null(ds10[[cf$dataset]])) next
+        if (!is.null(out) && any(out$dataset == cf$dataset & out$contrast == cf$contrast & out$list == md)) next
+        TOPK_MODE <- md
+        labs21 <- real_labs(cf$dataset, cf$contrast)$labs
+        cat(sprintf("21c: %s %s, %s-regulated lists, %d permutations...\n", cf$dataset, cf$contrast, md, B_18_REAL))
+        out <- rbind(out, cbind(data.frame(dataset = cf$dataset, contrast = cf$contrast, list = md), centred_exact_test(labs21, B_18_REAL)))
+        write.csv(out, f21c, row.names = FALSE)
+      }
+    }, finally = TOPK_MODE <- "abs")
+    print(read.csv(f21c), digits = 3)
+  }
+
+  # ---- 21d: unequal replicate noise at the observed SD ratios ----
+  if (need21(f21d)) {
+    set.seed(20261226)
+    res21 <- if (file.exists(f21d) && !REDO_STEP21) read.csv(f21d, stringsAsFactors = FALSE) else NULL
+    for (cfg in list(c("MAQC", "A-B"), c("MAQC", "C-D"), c("SEQC", "A-B"))) {
+      cp_a <- par10[[paste(cfg[1], cfg[2])]]; if (is.null(cp_a)) next
+      cp_a <- prefilter(cp_a, M_REP, median(cp_a$sigma^2)); n_a <- n_rep_of[[cfg[1]]]; f_a <- sd_factors(cfg[1], cfg[2])
+      for (sn_a in c("null_equal_sd", "null_real_sd", "null_real_sd_genewise", "kappa_0.5_real_sd")) {
+        if (!is.null(res21) && any(res21$dataset == cfg[1] & res21$contrast == cfg[2] & res21$scenario == sn_a)) next
+        fun_21 <- function(r) {
+          kap <- if (sn_a == "kappa_0.5_real_sd") 0.5 else 0
+          one21(lapply(1:6, function(l) {
+            fl <- if (sn_a == "null_equal_sd") 1 else f_a[l]
+            nz <- if (sn_a == "null_real_sd_genewise") fl * exp(rnorm(nrow(cp_a), 0, GENE_SD_CV)) else fl
+            sim_lab(cp_a, n_a, kap * cp_a$sigma, nz) }))
+        }
+        if (is.null(res21)) {
+          tt <- system.time(fun_21(0))[["elapsed"]]; n_par <- max(1, N_CORES); n_run <- if (n_par > 1) R_18 else R_18_SER
+          cat(sprintf("21d: one data set took %.1f s; 21d and 21e need roughly %.0f-%.0f min (%d cores)\n",
+                      tt, tt * n_run * 17 / n_par / 60 * 0.7, tt * n_run * 17 / n_par / 60 * 1.3, n_par))
+        }
+        cat(sprintf("21d: %s %s %s (%d data sets)...\n", cfg[1], cfg[2], sn_a, R_18))
+        v <- do.call(rbind, run_reps18(R_18, fun_21, keep = c("cp_a", "n_a", "f_a", "sn_a"), n_serial = R_18_SER))
+        res21 <- rbind(res21, summ21(v, dataset = cfg[1], contrast = cfg[2], scenario = sn_a,
+                                     target_sd_ratio = if (sn_a == "null_equal_sd") 1 else max(f_a) / min(f_a)))
+        write.csv(res21, f21d, row.names = FALSE)
+      }
+    }
+    print(res21, digits = 3)
+  }
+
+  # ---- 21e: negative binomial counts ----
+  if (need21(f21e) && file.exists(f_seqc) && !is.null(par10[["SEQC A-B"]])) {
+    set.seed(20261227)
+    cp_e <- par10[["SEQC A-B"]]; cp_e <- prefilter(cp_e, M_REP, median(cp_e$sigma^2))
+    cc   <- prep_seqc_counts(readRDS(f_seqc)); nbe <- nb_calib(cc, cp_e$gene); rm(cc)
+    s17  <- if (file.exists(f17)) read.csv(f17) else NULL
+    tgt  <- if (!is.null(s17)) s17$median_sd[s17$dataset == "SEQC" & s17$contrast == "A-B"] else NULL
+    if (length(tgt) != 6) tgt <- c(0.2343, 0.3082, 0.3986, 0.1760, 0.6332, 0.1438)
+    G_e <- length(nbe$pA); L0 <- matrix(0, G_e, 5)
+    dm_grid <- exp(seq(log(0.01), log(100), length.out = 25))     # same calibration as step19e
+    base_g  <- cummax(sapply(dm_grid, function(dm) median(sqrt(pooled_s2(sim_lab_nb2(nbe, n_rep_of[["SEQC"]], 0, dm, 0, L0))))))
+    half <- tgt / sqrt(2)
+    dm_e <- sapply(half, function(h) if (h <= base_g[1]) dm_grid[1] else if (h >= max(base_g)) max(dm_grid) else
+      exp(approx(base_g, log(dm_grid), h, ties = "ordered")$y))
+    base  <- sapply(dm_e, function(dm) median(sqrt(pooled_s2(sim_lab_nb2(nbe, n_rep_of[["SEQC"]], 0, dm, 0, L0)))))
+    extra <- sqrt(pmax(0, tgt^2 - base^2))
+    res21e <- if (file.exists(f21e) && !REDO_STEP21) read.csv(f21e, stringsAsFactors = FALSE) else NULL
+    for (sn_e in c("null_equal_dispersion", "null_real_dispersion", "kappa_0.5", "null_observed_sd_corr", "kappa_0.5_observed_sd_corr")) {
+      if (!is.null(res21e) && any(res21e$scenario == sn_e)) next
+      fun_e <- function(r) {
+        kap <- if (grepl("^kappa", sn_e)) 0.5 else 0
+        if (grepl("observed_sd_corr", sn_e)) {
+          Lmat <- matrix(rnorm(G_e * 5, 0, sqrt(1 / 5)), G_e)
+          one21(lapply(1:6, function(l) sim_lab_nb2(nbe, n_rep_of[["SEQC"]], kap * cp_e$sigma, dm_e[l], extra[l], Lmat)))
+        } else {
+          dm <- if (sn_e == "null_real_dispersion") nbe$d_lab else rep(1, 6)
+          one21(lapply(1:6, function(l) sim_lab_nb(nbe, n_rep_of[["SEQC"]], kap * cp_e$sigma, dm[l])))
+        }
+      }
+      cat(sprintf("21e: %s (%d data sets)...\n", sn_e, R_18))
+      v <- do.call(rbind, run_reps18(R_18, fun_e, keep = c("nbe", "cp_e", "extra", "dm_e", "G_e", "sn_e"), n_serial = R_18_SER))
+      res21e <- rbind(res21e, summ21(v, base = "SEQC", scenario = sn_e))
+      write.csv(res21e, f21e, row.names = FALSE)
+    }
+    print(res21e, digits = 3)
+  }
+  K_LIST <- 100; P_RBO <- 0.98; TOPK_MODE <- "abs"
+  cat(sprintf("step21 done. Time: %.1f min\n", as.numeric(difftime(Sys.time(), t21, units = "mins"))))
+}
+cat("step21 output files:", f21a, f21b, f21c, f21d, f21e, "\n")
+
+# ---- step22: further checks ----
+# 22a gene-wise bootstrap of H_mu after leaving out laboratories (B = 999), as in step19b
+# 22b parameters of the gene-wise bootstrap in the real data (laboratory factors f, gene-by-laboratory variation v)
+# 22c Figure 5 redrawn with the corrected legend ("All splits", set in step09); PNG, PDF and TIF are overwritten
+REDO_STEP22 <- FALSE  # TRUE recomputes step22
+f22a <- "step22a_bootstrap_gw_leave_out.csv"
+f22b <- "step22b_genewise_sd_params.csv"
+drops22 <- list(list("MAQC", "A-B", c("lab6")), list("MAQC", "A-B", c("lab1", "lab6")),
+                list("MAQC", "C-D", c("lab6")), list("MAQC", "C-D", c("lab1", "lab6")),
+                list("SEQC", "A-B", c("MAY")))
+need22a <- function() REDO_STEP22 || rows_of(f22a) < length(drops22)   # missing or incomplete
+need22b <- function() REDO_STEP22 || rows_of(f22b) < 18
+
+gw_params <- function(labs) {                                     # same estimates as inside boot_null_gw
+  s2  <- sapply(labs, pooled_s2)
+  df  <- sapply(labs, function(l) ncol(l$A) + ncol(l$B) - 2)
+  sig <- sqrt(rowMeans(s2)); ok <- sig > 0 & apply(s2 > 0, 1, all)
+  f   <- apply(sqrt(s2[ok, , drop = FALSE]) / sig[ok], 2, median)
+  do.call(rbind, lapply(seq_len(ncol(s2)), function(j) {
+    prior <- log((f[j] * sig)^2)
+    dev   <- log(s2[, j]) - prior - (digamma(df[j] / 2) - log(df[j] / 2))
+    v_smp <- trigamma(df[j] / 2); v_obs <- var(dev[ok]); v_tru <- max(0, v_obs - v_smp)
+    data.frame(laboratory = colnames(s2)[j], df = df[j], f = f[j], var_dev_log_var = v_obs, sampling_var_log_var = v_smp,
+               v_true = v_tru, shrink_weight = v_tru / (v_tru + v_smp),
+               sd_log_sd = sqrt(v_tru) / 2,                       # comparable with the lognormal SD of the simulations (0.25)
+               genes_used = sum(ok), genes_zero_var = sum(!ok))
+  }))
+}
+
+if (!REDO_STEP22 && !need22a() && !need22b()) {
+  cat("step22 outputs exist, skipping (set REDO_STEP22 <- TRUE to rerun).\n")
+} else {
+  t22 <- Sys.time()
+  par10 <- readRDS(f_par); ds10 <- list()
+  if (file.exists(f_maqc)) ds10$MAQC <- prep_maqc(readRDS(f_maqc))
+  if (file.exists(f_seqc)) ds10$SEQC <- prep_seqc(readRDS(f_seqc))
+
+  # ---- 22b: gene-wise bootstrap parameters (seconds) ----
+  if (need22b()) {
+    out <- list()
+    for (i in seq_len(nrow(configs7))) {
+      cf <- configs7[i, ]; if (is.null(ds10[[cf$dataset]])) next
+      rl22 <- real_labs(cf$dataset, cf$contrast)
+      out[[i]] <- data.frame(dataset = cf$dataset, contrast = cf$contrast, gw_params(rl22$labs)); rm(rl22)
+    }
+    write.csv(do.call(rbind, out), f22b, row.names = FALSE)
+    print(read.csv(f22b), digits = 3)
+  }
+
+  # ---- 22a: gene-wise bootstrap after leaving out laboratories ----
+  if (need22a()) {
+    set.seed(20261222)
+    oa <- if (file.exists(f22a) && !REDO_STEP22) read.csv(f22a, stringsAsFactors = FALSE) else NULL
+    for (dr in drops22) {
+      lbl <- paste(dr[[3]], collapse = " and ")
+      if (is.null(ds10[[dr[[1]]]])) next
+      if (!is.null(oa) && any(oa$dataset == dr[[1]] & oa$contrast == dr[[2]] & oa$excluded == lbl)) next
+      rl22 <- real_labs(dr[[1]], dr[[2]]); labs22 <- rl22$labs[setdiff(names(rl22$labs), dr[[3]])]; s0_22 <- rl22$s0; rm(rl22)
+      gen22 <- boot_null_gw(labs22)
+      st <- all_stats(labs22, "LFC", s0_22)
+      tt <- system.time(all_stats(gen22(), "LFC", s0_22))[["elapsed"]]
+      cat(sprintf("22a: %s %s without %s, %d bootstrap draws (one draw %.1f s; about %.0f-%.0f min with %d cores)...\n",
+                  dr[[1]], dr[[2]], lbl, B_18_REAL, tt, tt * B_18_REAL / max(1, N_CORES) / 60 * 0.7,
+                  tt * B_18_REAL / max(1, N_CORES) / 60 * 1.3, max(1, N_CORES)))
+      bt <- unlist(run_reps18(B_18_REAL, function(r) all_stats(gen22(), "LFC", s0_22)$glob, keep = c("gen22", "s0_22")))
+      oa <- rbind(oa, data.frame(dataset = dr[[1]], contrast = dr[[2]], excluded = lbl, labs = length(labs22),
+        sd_ratio = sd_ratio_of(labs22), T_obs = st$glob, T_boot_mean = mean(bt),
+        T_boot_q025 = quantile(bt, 0.025, names = FALSE), T_boot_q975 = quantile(bt, 0.975, names = FALSE),
+        p_boot_gw = (1 + sum(bt <= st$glob)) / (length(bt) + 1), B = length(bt)))
+      write.csv(oa, f22a, row.names = FALSE)                     # saved after every row, so an interrupted run resumes
+    }
+    print(read.csv(f22a), digits = 3)
+  }
+
+  # ---- 22c: Figure 5 with the corrected legend ----
+  ok22c <- FALSE
+  if (all(file.exists(c(f_curves, f12c)))) tryCatch({
+    cv22 <- read.csv(f_curves); cv22$label <- cfg_label(cv22$dataset, cv22$contrast); cv22 <- cv22[cv22$ranking == "LFC", ]
+    nb22 <- cv22[cv22$kappa == 0, c("label", "q025_rho", "q975_rho")]
+    bp22 <- read.csv(f12c)
+    if ("rho_standard" %in% names(bp22)) {
+      save_fig("Fig5", 6.5, 3.6, fig5(bp22, nb22[nb22$label == "SEQC A vs B", ]))
+      fp <- file.path(fig_dir, "Fig5.png"); ft <- file.path(fig_dir, "Fig5.tif")
+      ok22c <- tryCatch(png_to_tif_A(fp, ft), error = function(e) { cat("  TIF method A failed:", conditionMessage(e), "\n"); FALSE })
+      if (!ok22c) ok22c <- tryCatch(png_to_tif_B(fp, ft), error = function(e) { cat("  TIF method B failed:", conditionMessage(e), "\n"); FALSE })
+      cat(sprintf("22c: Fig5 PNG, PDF and TIF %s\n", if (ok22c) "written" else "written (TIF FAILED)"))
+    }
+  }, error = function(e) cat("22c: Figure 5 not redrawn:", conditionMessage(e), "\n")) else cat("22c: inputs for Figure 5 not found:", c(f_curves, f12c)[!file.exists(c(f_curves, f12c))], "\n")
+
+  cat(sprintf("step22 done. Time: %.1f min\n", as.numeric(difftime(Sys.time(), t22, units = "mins"))))
+}
+cat("step22 output files:", f22a, f22b, "and figures/Fig5.png, Fig5.pdf, Fig5.tif\n")
+
+# ---- step23: further checks ----
+# 23a null distribution of T under the most adverse noise scenario: laboratory SD factors and gene-by-laboratory
+#     SD variation estimated from the real data (step22b), without and with gene correlation (999 data sets per row);
+#     the observed exact T is compared with it
+# 23b bootstrap ablation: NB counts at the observed site SDs without gene correlation; Gaussian noise at the observed
+#     SEQC SD ratio with gene correlation; NB with laboratory-specific dispersions (gene-wise bootstrap added)
+# 23c Spearman correlation and IDR of fold changes on the full gene sets
+# 23d prefilter check: exact ceilings, rho-hat and T on the full and on the prefiltered gene sets, also after permutation
+# 23e Figures 2 and 3 redrawn (Figure 3 y-axis label now rho-hat only); PNG, PDF and TIF are overwritten
+REDO_STEP23 <- FALSE  # TRUE recomputes step23
+f23a <- "step23a_null_T_adverse_noise.csv"
+f23b <- "step23b_bootstrap_ablation_sim.csv"
+f23c <- "step23c_spearman_idr_full_genes.csv"
+f23d <- "step23d_prefilter_check.csv"
+R_23A <- 999   # null data sets per row in 23a
+N_PERM_23D <- 20  # permutations compared in 23d
+SPL_BOOT23 <- 30  # splits and lists per laboratory for T in 23a, as in the bootstrap tests
+sets23a <- list(list("MAQC", "A-B", character()), list("MAQC", "A-B", "lab6"), list("MAQC", "A-B", c("lab1", "lab6")),
+                list("MAQC", "C-D", character()), list("MAQC", "C-D", "lab6"), list("MAQC", "C-D", c("lab1", "lab6")),
+                list("SEQC", "A-B", character()))
+n23 <- c(a = 2 * length(sets23a), b = 5, c = 45, d = 3)          # rows of a complete output file
+need23 <- function(f) REDO_STEP23 || rows_of(f) < n23[[sub("^step23([a-d]).*", "\\1", f)]]
+
+gw_par23 <- function() {                                          # f and SD of log SD per laboratory (step22b; embedded copy if missing)
+  p <- if (file.exists(f22b)) tryCatch(read.csv(f22b, stringsAsFactors = FALSE), error = function(e) NULL) else NULL
+  if (is.null(p) || nrow(p) < 18) p <- data.frame(
+    dataset = rep(c("MAQC", "MAQC", "SEQC"), each = 6), contrast = rep(c("A-B", "C-D", "A-B"), each = 6),
+    laboratory = c(paste0("lab", 1:6), paste0("lab", 1:6), "AGR", "BGI", "CNL", "COH", "MAY", "NVS"),
+    f = c(0.8186, 0.8589, 0.8347, 1.1932, 0.9400, 0.8300, 0.8600, 0.8107, 1.0692, 1.3660, 0.7387, 0.5784,
+          0.6402, 0.8834, 1.0892, 0.4818, 1.6720, 0.4026),
+    sd_log_sd = c(0.2766, 0.3277, 0.2336, 0.2852, 0.2947, 0.3311, 0.1929, 0.3188, 0.1719, 0.1899, 0.2813, 0.2788,
+                  0, 0.0602, 0, 0.5031, 0, 0.3604))
+  p
+}
+sim_lab23 <- function(cp, n, b_sd, noise, Lmat = NULL) {          # Gaussian laboratory, gene-wise SD, optional latent factors
+  G <- nrow(cp); b <- rnorm(G, 0, b_sd)
+  e <- function() if (is.null(Lmat)) matrix(rnorm(G * n), G) else
+    sqrt(0.5) * matrix(rnorm(G * n), G) + sqrt(0.5) * Lmat %*% matrix(rnorm(5 * n), 5)
+  list(A = (cp$mu + b) / 2 + noise * cp$sigma * e(), B = -(cp$mu + b) / 2 + noise * cp$sigma * e())
+}
+sim_lab_nb3 <- function(nb, n, b_sd, dmult, extra) {             # as sim_lab_nb2, extra noise independent across genes
+  G <- length(nb$pA); b <- rnorm(G, 0, b_sd)
+  one <- function(p, sgn) {
+    lib <- nb$Lm * exp(rnorm(n, 0, 0.1))
+    mu  <- outer(p * 2^(sgn * b / 2), lib) * 2^(extra * matrix(rnorm(G * n), G))
+    C   <- matrix(rnbinom(G * n, size = 1 / (nb$disp * dmult), mu = mu), G)
+    log2(t(t(C + 2) / (lib + 4)) * 1e6)
+  }
+  list(A = one(nb$pA, 1), B = one(nb$pB, -1))
+}
+one23 <- function(labs_s) {                                       # centred permutation and both bootstraps on one data set
+  obs <- glob_stat_n(labs_s, SPL10, BTW10); lc <- center_labs(labs_s)
+  pm <- replicate(B_18, glob_stat_n(permute_labs(lc), SPL10, BTW10))
+  g1 <- boot_null(labs_s);    b1 <- replicate(B_18, glob_stat_n(g1(), SPL10, BTW10))
+  g2 <- boot_null_gw(labs_s); b2 <- replicate(B_18, glob_stat_n(g2(), SPL10, BTW10))
+  pv <- function(x) (1 + sum(x <= obs, na.rm = TRUE)) / (B_18 + 1)
+  c(T_rho = obs, p_centred = pv(pm), p_boot = pv(b1), p_boot_gw = pv(b2), sd_ratio = sd_ratio_of(labs_s))
+}
+
+if (!REDO_STEP23 && !any(sapply(c(f23a, f23b, f23c, f23d), need23))) {
+  cat("step23 outputs exist, skipping (set REDO_STEP23 <- TRUE to rerun).\n")
+} else {
+  t23 <- Sys.time()
+  par10 <- readRDS(f_par); ds10 <- list()
+  if (file.exists(f_maqc)) ds10$MAQC <- prep_maqc(readRDS(f_maqc))
+  if (file.exists(f_seqc)) ds10$SEQC <- prep_seqc(readRDS(f_seqc))
+  gp23 <- gw_par23()
+
+  # ---- 23c: Spearman and IDR on the full gene sets (minutes) ----
+  if (need23(f23c)) {
+    has_idr <- requireNamespace("idr", quietly = TRUE)
+    if (!has_idr) has_idr <- tryCatch({ install.packages("idr"); requireNamespace("idr", quietly = TRUE) }, error = function(e) FALSE)
+    idr_n23 <- function(a, b) {
+      if (!has_idr) return(NA)
+      tryCatch({ fit <- idr::est.IDR(cbind(abs(a), abs(b)), mu = 2.6, sigma = 1.3, rho = 0.8, p = 0.1, eps = 0.001, max.ite = 30)
+                 sum(fit$IDR < 0.05) }, error = function(e) NA)
+    }
+    out <- list()
+    for (i in seq_len(nrow(configs7))) {
+      cf <- configs7[i, ]; if (is.null(ds10[[cf$dataset]])) next
+      rl <- real_labs(cf$dataset, cf$contrast); g <- rl$g
+      lf_full <- sapply(rl$labs0, function(l) rowMeans(l[[g[1]]]) - rowMeans(l[[g[2]]]))
+      lf_filt <- sapply(rl$labs, function(l) rowMeans(l$A) - rowMeans(l$B))
+      pr <- combn(names(rl$labs), 2)
+      cat(sprintf("23c: %s %s, %d genes (prefiltered %d)...\n", cf$dataset, cf$contrast, nrow(lf_full), nrow(lf_filt)))
+      for (j in seq_len(ncol(pr))) {
+        a <- pr[1, j]; b <- pr[2, j]; nid <- idr_n23(lf_full[, a], lf_full[, b])
+        out[[length(out) + 1]] <- data.frame(dataset = cf$dataset, contrast = cf$contrast, lab1 = a, lab2 = b,
+          genes_full = nrow(lf_full), genes_prefiltered = nrow(lf_filt),
+          spearman_full = cor(lf_full[, a], lf_full[, b], method = "spearman"),
+          spearman_prefiltered = cor(lf_filt[, a], lf_filt[, b], method = "spearman"),
+          idr_reproducible_n_full = nid, idr_reproducible_prop_full = nid / nrow(lf_full))
+      }
+      rm(rl, lf_full, lf_filt)
+    }
+    res <- do.call(rbind, out); write.csv(res, f23c, row.names = FALSE)
+    for (k in unique(paste(res$dataset, res$contrast))) {         # ranges per configuration (NA-safe)
+      d <- res[paste(res$dataset, res$contrast) == k, ]
+      cat(sprintf("  %s: Spearman full %.3f-%.3f, prefiltered %.3f-%.3f, IDR proportion full %s\n", k,
+                  min(d$spearman_full), max(d$spearman_full), min(d$spearman_prefiltered), max(d$spearman_prefiltered),
+                  if (all(is.na(d$idr_reproducible_prop_full))) "NA" else
+                    sprintf("%.2f-%.2f", min(d$idr_reproducible_prop_full, na.rm = TRUE), max(d$idr_reproducible_prop_full, na.rm = TRUE))))
+    }
+  }
+
+  # ---- 23d: prefilter check, observed and permuted data (minutes to an hour) ----
+  if (need23(f23d)) {
+    set.seed(20261231)
+    out <- if (file.exists(f23d) && !REDO_STEP23) read.csv(f23d, stringsAsFactors = FALSE) else NULL
+    for (i in seq_len(nrow(configs7))) {
+      cf <- configs7[i, ]; if (is.null(ds10[[cf$dataset]])) next
+      if (!is.null(out) && any(out$dataset == cf$dataset & out$contrast == cf$contrast)) next
+      rl <- real_labs(cf$dataset, cf$contrast); g <- rl$g
+      lab_full <- lapply(rl$labs0, function(l) list(A = l[[g[1]]], B = l[[g[2]]])); lab_filt <- rl$labs; rm(rl)
+      cat(sprintf("23d: %s %s, observed data and %d permutations on %d and %d genes...\n", cf$dataset, cf$contrast,
+                  N_PERM_23D, nrow(lab_full[[1]]$A), nrow(lab_filt[[1]]$A)))
+      s_full <- exact_stats_R(lab_full); s_filt <- exact_stats_R(lab_filt)
+      cn <- grep("^C_", names(s_full))
+      R_pair <- function(labs) { LC <- lapply(labs, lab_cache); Cv <- sapply(names(labs), function(l) ceiling_all(labs[[l]], LC[[l]])[["C"]])
+        pr <- combn(length(labs), 2); apply(pr, 2, function(p) between_all(LC[[p[1]]], LC[[p[2]]]) / sqrt(Cv[p[1]] * Cv[p[2]])) }
+      dR <- max(abs(R_pair(lab_full) - R_pair(lab_filt)))
+      cf_full <- center_labs(lab_full); cf_filt <- center_labs(lab_filt)
+      dT <- sapply(seq_len(N_PERM_23D), function(r) {
+        sd_r <- 1000 + r
+        set.seed(sd_r); pf <- permute_labs(cf_full); set.seed(sd_r); pk <- permute_labs(cf_filt)
+        abs(exact_stats_R(pf)[["T"]] - exact_stats_R(pk)[["T"]]) })
+      out <- rbind(out, data.frame(dataset = cf$dataset, contrast = cf$contrast, genes_full = nrow(lab_full[[1]]$A),
+        genes_prefiltered = nrow(lab_filt[[1]]$A), max_abs_diff_ceiling = max(abs(s_full[cn] - s_filt[cn])),
+        max_abs_diff_rho_pair = dR, abs_diff_T = abs(s_full[["T"]] - s_filt[["T"]]),
+        n_perm = N_PERM_23D, max_abs_diff_T_permuted = max(dT), n_perm_with_diff = sum(dT > 1e-12)))
+      write.csv(out, f23d, row.names = FALSE); rm(lab_full, lab_filt, cf_full, cf_filt)
+    }
+    print(read.csv(f23d), digits = 3)
+  }
+
+  # ---- 23a: null distribution of T under the most adverse noise scenario ----
+  if (need23(f23a)) {
+    set.seed(20261229)
+    out <- if (file.exists(f23a) && !REDO_STEP23) read.csv(f23a, stringsAsFactors = FALSE) else NULL
+    first <- TRUE
+    for (s in sets23a) for (corr23 in c(FALSE, TRUE)) {
+      lbl <- if (length(s[[3]])) paste(s[[3]], collapse = " and ") else "none"
+      vr  <- if (corr23) "genewise_sd_correlated_genes" else "genewise_sd"
+      if (is.null(ds10[[s[[1]]]]) || is.null(par10[[paste(s[[1]], s[[2]])]])) next
+      if (!is.null(out) && any(out$dataset == s[[1]] & out$contrast == s[[2]] & out$excluded == lbl & out$variant == vr)) next
+      rl <- real_labs(s[[1]], s[[2]]); labs_r <- rl$labs[setdiff(names(rl$labs), s[[3]])]; rm(rl)
+      T_obs <- exact_stats_R(labs_r)[["T"]]
+      cp23 <- par10[[paste(s[[1]], s[[2]])]]; cp23 <- prefilter(cp23, M_REP, median(cp23$sigma^2)); n23r <- n_rep_of[[s[[1]]]]
+      pp <- gp23[gp23$dataset == s[[1]] & gp23$contrast == s[[2]], ]; pp <- pp[match(names(labs_r), pp$laboratory), ]
+      f23 <- pp$f; v23 <- pp$sd_log_sd; c23 <- corr23
+      fun_a <- function(r) {
+        G <- nrow(cp23); Lm <- if (c23) matrix(rnorm(G * 5, 0, sqrt(1 / 5)), G) else NULL
+        glob_stat_n(lapply(seq_along(f23), function(l) sim_lab23(cp23, n23r, 0, f23[l] * exp(rnorm(G, 0, v23[l])), Lm)),
+                    SPL_BOOT23, SPL_BOOT23)
+      }
+      if (first) {
+        tt <- system.time(fun_a(0))[["elapsed"]]; first <- FALSE
+        cat(sprintf("23a: one data set took %.1f s; 23a needs roughly %.0f-%.0f min with %d cores\n", tt,
+                    tt * R_23A * n23[["a"]] / max(1, N_CORES) / 60 * 0.7, tt * R_23A * n23[["a"]] / max(1, N_CORES) / 60 * 1.3, max(1, N_CORES)))
+      }
+      cat(sprintf("23a: %s %s, %s, %s (%d data sets)...\n", s[[1]], s[[2]], if (lbl == "none") "all laboratories" else paste("without", lbl), vr, R_23A))
+      tn <- unlist(run_reps18(R_23A, fun_a, keep = c("cp23", "n23r", "f23", "v23", "c23", "SPL_BOOT23")))
+      out <- rbind(out, data.frame(dataset = s[[1]], contrast = s[[2]], excluded = lbl, labs = length(labs_r), variant = vr,
+        sd_ratio_factors = max(f23) / min(f23), T_obs_exact = T_obs, n_sim = length(tn), T_null_mean = mean(tn),
+        T_null_sd = sd(tn), T_null_min = min(tn), T_null_q001 = quantile(tn, 0.001, names = FALSE),
+        T_null_q01 = quantile(tn, 0.01, names = FALSE), T_null_q025 = quantile(tn, 0.025, names = FALSE),
+        n_null_le_obs = sum(tn <= T_obs), p_sim = (1 + sum(tn <= T_obs)) / (length(tn) + 1)))
+      write.csv(out, f23a, row.names = FALSE)                     # saved after every row, so an interrupted run resumes
+    }
+    print(read.csv(f23a), digits = 3)
+  }
+
+  # ---- 23b: bootstrap ablation (SEQC A vs B) ----
+  if (need23(f23b) && file.exists(f_seqc) && !is.null(par10[["SEQC A-B"]])) {
+    set.seed(20261230)
+    cp_b <- par10[["SEQC A-B"]]; cp_b <- prefilter(cp_b, M_REP, median(cp_b$sigma^2)); n_b <- n_rep_of[["SEQC"]]
+    cc <- prep_seqc_counts(readRDS(f_seqc)); nbb <- nb_calib(cc, cp_b$gene); rm(cc)
+    s17 <- if (file.exists(f17)) read.csv(f17) else NULL
+    tgt <- if (!is.null(s17)) s17$median_sd[s17$dataset == "SEQC" & s17$contrast == "A-B"] else NULL
+    if (length(tgt) != 6) tgt <- c(0.2343, 0.3082, 0.3986, 0.1760, 0.6332, 0.1438)       # observed median SDs, AGR ... NVS
+    G_b <- length(nbb$pA)
+    dm_grid <- exp(seq(log(0.01), log(100), length.out = 25))                           # same calibration as step19e
+    base_g  <- cummax(sapply(dm_grid, function(dm) median(sqrt(pooled_s2(sim_lab_nb3(nbb, n_b, 0, dm, 0))))))
+    half <- tgt / sqrt(2)
+    dm_b <- sapply(half, function(h) if (h <= base_g[1]) dm_grid[1] else if (h >= max(base_g)) max(dm_grid) else
+      exp(approx(base_g, log(dm_grid), h, ties = "ordered")$y))
+    base  <- sapply(dm_b, function(dm) median(sqrt(pooled_s2(sim_lab_nb3(nbb, n_b, 0, dm, 0)))))
+    extra <- sqrt(pmax(0, tgt^2 - base^2)); f_b <- sd_factors("SEQC", "A-B")
+    res <- if (file.exists(f23b) && !REDO_STEP23) read.csv(f23b, stringsAsFactors = FALSE) else NULL
+    first <- TRUE
+    for (sn_b in c("nb_observed_sd_independent", "kappa_0.5_nb_observed_sd_independent",
+                   "gauss_observed_sd_correlated", "kappa_0.5_gauss_observed_sd_correlated", "nb_real_dispersion")) {
+      if (!is.null(res) && any(res$scenario == sn_b)) next
+      fun_b <- function(r) {
+        kap <- if (grepl("^kappa", sn_b)) 0.5 else 0
+        if (grepl("nb_observed_sd_independent", sn_b))
+          return(one23(lapply(1:6, function(l) sim_lab_nb3(nbb, n_b, kap * cp_b$sigma, dm_b[l], extra[l]))))
+        if (grepl("gauss_observed_sd_correlated", sn_b)) {
+          Lm <- matrix(rnorm(nrow(cp_b) * 5, 0, sqrt(1 / 5)), nrow(cp_b))
+          return(one23(lapply(1:6, function(l) sim_lab23(cp_b, n_b, kap * cp_b$sigma, f_b[l], Lm))))
+        }
+        one23(lapply(1:6, function(l) sim_lab_nb(nbb, n_b, 0, nbb$d_lab[l])))
+      }
+      if (first) {
+        tt <- system.time(fun_b(0))[["elapsed"]]; first <- FALSE; n_par <- max(1, N_CORES); n_run <- if (n_par > 1) R_18 else R_18_SER
+        cat(sprintf("23b: one data set took %.1f s; 23b needs roughly %.0f-%.0f min (%d cores)\n",
+                    tt, tt * n_run * 5 / n_par / 60 * 0.7, tt * n_run * 5 / n_par / 60 * 1.3, n_par))
+      }
+      cat(sprintf("23b: %s (%d data sets)...\n", sn_b, R_18))
+      v <- do.call(rbind, run_reps18(R_18, fun_b, keep = c("nbb", "cp_b", "n_b", "extra", "dm_b", "f_b", "sn_b"), n_serial = R_18_SER))
+      res <- rbind(res, data.frame(base = "SEQC", scenario = sn_b, n_sim = nrow(v), B = B_18,
+        mean_sd_ratio = mean(v[, "sd_ratio"]), mean_T_rho = mean(v[, "T_rho"]),
+        reject05_centred = mean(v[, "p_centred"] <= 0.05), reject05_boot = mean(v[, "p_boot"] <= 0.05),
+        reject05_boot_gw = mean(v[, "p_boot_gw"] <= 0.05), reject10_centred = mean(v[, "p_centred"] <= 0.10),
+        reject10_boot = mean(v[, "p_boot"] <= 0.10), reject10_boot_gw = mean(v[, "p_boot_gw"] <= 0.10)))
+      write.csv(res, f23b, row.names = FALSE)
+    }
+    print(res, digits = 3)
+  }
+
+  # ---- 23e: Figures 2 and 3 redrawn (Figure 3 y-axis label changed in fig3) ----
+  tryCatch({
+    cv23 <- read.csv(f_curves); cv23$label <- cfg_label(cv23$dataset, cv23$contrast); cv23 <- cv23[cv23$ranking == "LFC", ]
+    nb23 <- cv23[cv23$kappa == 0, c("label", "q025_rho", "q975_rho")]
+    rp23 <- read.csv(f12a); rp23$label <- cfg_label(rp23$dataset, rp23$contrast)
+    cal23 <- read.csv(f_cal); fl23 <- setNames(cal23$floor_rbo, cfg_label(cal23$dataset, cal23$contrast))
+    set.seed(9)                                                    # same seed and order as step12, so the jitter is unchanged
+    save_fig("Fig2", 6.8, 3.8, fig2(rp23, fl23)); save_fig("Fig3", 7.2, 3.8, fig3(rp23, nb23))
+    for (fg in c("Fig2", "Fig3")) {
+      fp <- file.path(fig_dir, paste0(fg, ".png")); ft <- file.path(fig_dir, paste0(fg, ".tif"))
+      ok <- tryCatch(png_to_tif_A(fp, ft), error = function(e) { cat("  TIF method A failed:", conditionMessage(e), "\n"); FALSE })
+      if (!ok) ok <- tryCatch(png_to_tif_B(fp, ft), error = function(e) { cat("  TIF method B failed:", conditionMessage(e), "\n"); FALSE })
+      cat(sprintf("23e: %s PNG, PDF and TIF %s\n", fg, if (isTRUE(ok)) "written" else "written (TIF FAILED)"))
+    }
+  }, error = function(e) cat("23e: figures not redrawn:", conditionMessage(e), "\n"))
+
+  cat(sprintf("step23 done. Time: %.1f min\n", as.numeric(difftime(Sys.time(), t23, units = "mins"))))
+}
+cat("step23 output files:", f23a, f23b, f23c, f23d, "and figures/Fig2, Fig3 (.png, .pdf, .tif)\n")
+
