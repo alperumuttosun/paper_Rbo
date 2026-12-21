@@ -1,0 +1,3 @@
+"dataset","contrast","level","n_features","C_min","C_max","T_obs","T_perm_mean","p_global","B"
+"MAQC","A-B","gene, probe sets averaged",17519,0.864537397317244,0.906735728745755,0.898714216974842,1.00435252026342,0.01,999
+"MAQC","C-D","gene, probe sets averaged",17519,0.246529964729745,0.679225822428287,0.713983525629615,1.13491345234428,0.011,999

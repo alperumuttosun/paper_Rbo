@@ -1,0 +1,4 @@
+"dataset","contrast","genes_full","genes_prefiltered","max_abs_diff_ceiling","max_abs_diff_rho_pair","abs_diff_T","n_perm","max_abs_diff_T_permuted","n_perm_with_diff"
+"MAQC","A-B",41006,5961,0,0,0,20,0,0
+"MAQC","C-D",41006,6509,0,0,0,20,0,0
+"SEQC","A-B",17260,5454,0,0,0,20,0,0

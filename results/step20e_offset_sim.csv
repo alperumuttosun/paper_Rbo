@@ -1,0 +1,7 @@
+"dataset","contrast","scenario","offset_sd","n_sim","B","mean_T_rho","reject05_rho_plain","reject05_rho_centred","reject05_E_plain","reject05_E_centred","reject10_rho_plain","reject10_rho_centred","reject10_E_plain","reject10_E_centred"
+"MAQC","A-B","null_offsets",3.07782889599518,100,49,1.00060155597818,0,0.03,0,0.54,0,0.11,0,0.69
+"MAQC","A-B","kappa_0.5_offsets",3.07782889599518,100,49,0.979911635106772,0,0.94,0,1,0,0.97,0,1
+"MAQC","C-D","null_offsets",4.25607651289481,100,49,1.00131719118009,0,0.03,0,0.78,0,0.08,0,0.91
+"MAQC","C-D","kappa_0.5_offsets",4.25607651289481,100,49,0.85794650282062,0.11,1,0,1,0.52,1,0,1
+"SEQC","A-B","null_offsets",0.302715854515358,100,49,0.998296313102854,0.04,0.05,0,0.89,0.13,0.13,0,0.99
+"SEQC","A-B","kappa_0.5_offsets",0.302715854515358,100,49,0.913644165207825,0.99,1,0.8,1,1,1,0.92,1

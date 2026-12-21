@@ -1,0 +1,6 @@
+"base","scenario","n_sim","B","mean_sd_ratio","mean_T_rho","reject05_centred","reject05_boot","reject05_boot_gw","reject10_centred","reject10_boot","reject10_boot_gw"
+"SEQC","nb_observed_sd_independent",100,49,4.42848149320629,0.963355402423256,0.29,0.02,0.01,0.54,0.02,0.02
+"SEQC","kappa_0.5_nb_observed_sd_independent",100,49,4.43800718739202,0.895546982843051,0.99,0.4,0.38,1,0.61,0.57
+"SEQC","gauss_observed_sd_correlated",100,49,4.33258420589557,0.9722880780727,0.22,0.16,0.21,0.34,0.26,0.22
+"SEQC","kappa_0.5_gauss_observed_sd_correlated",100,49,4.46131523435356,0.876557268068019,0.97,0.94,0.94,1,0.99,0.98
+"SEQC","nb_real_dispersion",100,49,1.50436440365443,0.994734144664273,0.1,0.06,0.08,0.18,0.13,0.11

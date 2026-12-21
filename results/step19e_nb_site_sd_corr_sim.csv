@@ -1,0 +1,3 @@
+"base","scenario","target_sd_ratio","n_sim","B","mean_sd_ratio","mean_T_rho","reject05_perm_rho","reject05_perm_E","reject05_boot","reject05_boot_gw","reject10_perm_rho","reject10_perm_E","reject10_boot","reject10_boot_gw"
+"SEQC","null_observed_sd_corr",4.4034429883729,100,49,4.41121704217634,0.964460764052629,0.29,0,0.01,0.01,0.49,0,0.02,0.01
+"SEQC","kappa_0.5_observed_sd_corr",4.4034429883729,100,49,4.42557999076441,0.897439601097012,0.97,0,0.47,0.44,0.99,0.01,0.66,0.6
